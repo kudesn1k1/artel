@@ -1,6 +1,7 @@
 package simtest
 
 import (
+	"errors"
 	"fmt"
 	"reflect"
 	"strings"
@@ -50,7 +51,7 @@ func (c *pingCore) Tick() []artel.Envelope {
 	return out
 }
 
-func (c *pingCore) Deliver(artel.Message) []artel.Envelope { c.pings++; return nil }
+func (c *pingCore) Deliver(artel.Message) ([]artel.Envelope, error) { c.pings++; return nil, nil }
 
 func (c *pingCore) SendResult(_ string, kind artel.Kind, err error) {
 	c.resultKinds = append(c.resultKinds, kind)
@@ -141,6 +142,93 @@ func TestRunTraceTableOnAnIdealNetwork(t *testing.T) {
 	}
 	if len(res.Violations) != 0 {
 		t.Fatalf("no oracles were attached, yet Violations=%v", res.Violations)
+	}
+}
+
+// errCore refuses every message it is handed.
+type errCore struct{ pingCore }
+
+func (c *errCore) Deliver(artel.Message) ([]artel.Envelope, error) {
+	c.pings++
+	return nil, errors.New("refused")
+}
+
+type errNode struct{ core *errCore }
+
+func (n *errNode) Core() artel.Core { return n.core }
+
+func (n *errNode) Apply(string) error { return nil }
+
+func (n *errNode) Observe() Observation {
+	s := fmt.Sprintf("pings:%d", n.core.pings)
+	return Observation{Node: n.core.self, State: []byte(s), Value: s}
+}
+
+type errSubject struct{ nodes []*errNode }
+
+func (s *errSubject) NewNode(id string, _ int, peers []string) Node {
+	n := &errNode{core: &errCore{pingCore{self: id, peers: peers}}}
+	s.nodes = append(s.nodes, n)
+	return n
+}
+
+// A core's refusal is part of the record: the deliver row carries the error,
+// and since here the sender learns what the receiver answered, so does the
+// sender's result. The rest of the trace is the ideal network's.
+func TestRunRecordsARefusedDelivery(t *testing.T) {
+	s := Scenario{Seed: 1, Nodes: 2, Topology: FullMesh(2), Interval: 10, Horizon: 25, Settle: 0}
+	sub := &errSubject{}
+	res := Run(s, sub)
+
+	var want []Event
+	for _, tick := range []Dur{0, 10, 20} {
+		base := uint64(len(want))
+		want = append(want,
+			Event{T: tick, Kind: EventTick, Node: "n0"},
+			Event{T: tick, Kind: EventSend, Node: "n0", Peer: "n1", MsgKind: "push"},
+			Event{T: tick, Kind: EventTick, Node: "n1"},
+			Event{T: tick, Kind: EventSend, Node: "n1", Peer: "n0", MsgKind: "push"},
+			Event{T: tick + 1, Kind: EventDeliver, Node: "n1", Peer: "n0", MsgKind: "push", Sent: base + 1, Err: "refused"},
+			Event{T: tick + 1, Kind: EventDeliver, Node: "n0", Peer: "n1", MsgKind: "push", Sent: base + 3, Err: "refused"},
+			Event{T: tick + 1, Kind: EventSendResult, Node: "n0", Peer: "n1", MsgKind: "push", Sent: base + 1, Err: "refused"},
+			Event{T: tick + 1, Kind: EventSendResult, Node: "n1", Peer: "n0", MsgKind: "push", Sent: base + 3, Err: "refused"},
+		)
+	}
+	want = append(want,
+		Event{T: 25, Kind: EventObserve, Node: "n0"},
+		Event{T: 25, Kind: EventObserve, Node: "n1"},
+	)
+	expectTrace(t, res.Trace.Events, want)
+
+	for _, n := range sub.nodes {
+		if n.core.pings != 3 || n.core.errs != 3 || n.core.oks != 0 {
+			t.Fatalf("%s: pings=%d errs=%d oks=%d, want 3 refused deliveries and 3 failed results",
+				n.core.self, n.core.pings, n.core.errs, n.core.oks)
+		}
+	}
+}
+
+// A lost ack is the loss of a confirmation, and a refusal confirms nothing:
+// under an ack that is always lost, the sender still learns the refusal.
+func TestRunLosesNoAckOfARefusal(t *testing.T) {
+	s := Scenario{
+		Seed: 1, Nodes: 2, Topology: FullMesh(2), Interval: 10, Horizon: 5, Settle: 0,
+		Faults: []FaultEntry{{At: 0, Until: 5, Kind: FaultAckLost, P: 1}},
+	}
+	res := Run(s, &errSubject{})
+
+	results := 0
+	for _, e := range res.Trace.Events {
+		if e.Kind != EventSendResult {
+			continue
+		}
+		results++
+		if e.Err != "refused" {
+			t.Fatalf("the sender learned %q, want the refusal: %+v", e.Err, e)
+		}
+	}
+	if results != 2 {
+		t.Fatalf("%d send results, want 2 (one per node)", results)
 	}
 }
 
@@ -241,15 +329,15 @@ type echoCore struct {
 	budget int
 }
 
-func (c *echoCore) Deliver(m artel.Message) []artel.Envelope {
+func (c *echoCore) Deliver(m artel.Message) ([]artel.Envelope, error) {
 	c.pings++
 	if c.budget == 0 {
-		return nil
+		return nil, nil
 	}
 	if c.budget > 0 {
 		c.budget--
 	}
-	return []artel.Envelope{{To: m.From, Msg: artel.Message{From: c.self, Kind: artel.KindPush}}}
+	return []artel.Envelope{{To: m.From, Msg: artel.Message{From: c.self, Kind: artel.KindPush}}}, nil
 }
 
 type echoNode struct{ core *echoCore }

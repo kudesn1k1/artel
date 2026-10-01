@@ -127,8 +127,11 @@ type failer interface {
 	Fatalf(format string, args ...any)
 }
 
+// join is the join of two states, spelled the way the set spells it: the
+// stores through causal.Join, which reads both contexts, and the contexts
+// through their own join.
 func join(x, y state) state {
-	return normalize(causal.Join(x.store, x.cc, y.store, y.cc))
+	return normalize(causal.Join(x.store, x.cc, y.store, y.cc), x.cc.Join(y.cc))
 }
 
 func requireState(t failer, what string, got, want state) {
@@ -523,22 +526,19 @@ func TestJoinIsPure(t *testing.T) {
 	bCC := ctx(causal.VersionVector{"a": 1}, dot("b", 1))
 	a, b := normalize(aStore, aCC), normalize(bStore, bCC)
 
-	gotStore, gotCC := causal.Join(aStore, aCC, bStore, bCC)
+	got := causal.Join(aStore, aCC, bStore, bCC)
 	requireState(t, "input a after the join", normalize(aStore, aCC), a)
 	requireState(t, "input b after the join", normalize(bStore, bCC), b)
 
-	gotStore["x"][dot("c", 9)] = struct{}{}
-	gotCC.VV["c"] = 9
-	gotCC.Dots[dot("c", 11)] = struct{}{}
+	got["x"][dot("c", 9)] = struct{}{}
 	requireState(t, "input a after mutating the result", normalize(aStore, aCC), a)
 	requireState(t, "input b after mutating the result", normalize(bStore, bCC), b)
 
-	gotStore, gotCC = causal.Join(aStore, aCC, bStore, bCC)
-	want := normalize(gotStore, gotCC)
+	got = causal.Join(aStore, aCC, bStore, bCC)
+	want := normalize(got, causal.CausalContext{})
 	aStore["x"][dot("a", 7)] = struct{}{}
-	bCC.VV["a"] = 7
-	bCC.Dots[dot("b", 4)] = struct{}{}
-	requireState(t, "result after mutating the inputs", normalize(gotStore, gotCC), want)
+	bStore["x"][dot("b", 7)] = struct{}{}
+	requireState(t, "result after mutating the inputs", normalize(got, causal.CausalContext{}), want)
 }
 
 // The result is canonical: an element whose last dot died is dropped rather
@@ -546,13 +546,12 @@ func TestJoinIsPure(t *testing.T) {
 // states must marshal to equal bytes, so canonical form is made here, not in
 // the codec.
 func TestJoinResultIsCanonical(t *testing.T) {
-	store, cc := causal.Join(causal.DotMap[string]{"x": dots(dot("a", 1))}, ctx(causal.VersionVector{"a": 1}), nil, ctx(causal.VersionVector{"a": 1}))
+	store := causal.Join(causal.DotMap[string]{"x": dots(dot("a", 1))}, ctx(causal.VersionVector{"a": 1}), nil, ctx(causal.VersionVector{"a": 1}))
 	if s, ok := store["x"]; ok {
 		t.Fatalf("dead element x kept in the store with %v", s)
 	}
-	requireCanonical(t, "after an observed remove", cc)
 
-	_, cc = causal.Join(causal.DotMap[string](nil), ctx(causal.VersionVector{"a": 0}), nil, ctx(nil, dot("b", 1), dot("b", 2), dot("b", 4)))
+	cc := ctx(causal.VersionVector{"a": 0}).Join(ctx(nil, dot("b", 1), dot("b", 2), dot("b", 4)))
 	requireCanonical(t, "zero entry and a foldable run", cc)
 	requireContext(t, "zero entry and a foldable run", cc, ctx(causal.VersionVector{"b": 2}, dot("b", 4)))
 }

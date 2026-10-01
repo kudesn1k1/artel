@@ -160,7 +160,11 @@ func (e *Engine[S, R]) consume(ctx context.Context, m Message) error {
 		return fmt.Errorf("decoding message: %w", err)
 	}
 
-	e.local.Merge(state)
+	// A refusal is logged, never reported: the sender would resend the refused
+	// delta forever.
+	if _, err := e.local.Merge(state); err != nil {
+		e.log.Error("failed to merge", "peer", m.From, "err", err)
+	}
 	return nil
 }
 

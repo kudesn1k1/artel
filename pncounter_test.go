@@ -5,7 +5,56 @@ import (
 	"testing"
 )
 
+// Tests for the delta-state PNCounter: the value is signed, exchanging deltas
+// converges like exchanging states, the delta buffer collapses and drains,
+// Join is pure, and Merge says whether it moved the state.
+
 func samePN(a, b PNCounterState) bool { return reflect.DeepEqual(a, b) }
+
+// Merge says whether the join moved the state. Increments and decrements are
+// counted apart, so either side growing alone is a change. A counter never
+// refuses.
+func TestPNCounterMergeReportsChange(t *testing.T) {
+	counts := func(kv ...any) map[string]uint64 {
+		m := map[string]uint64{}
+		for i := 0; i < len(kv); i += 2 {
+			m[kv[i].(string)] = uint64(kv[i+1].(int))
+		}
+		return m
+	}
+	for _, tc := range []struct {
+		name     string
+		inc, dec uint64 // what replica A has counted itself before the merge
+		in       PNCounterState
+		changed  bool
+		value    int64
+	}{
+		{"a replica it has never heard of", 0, 0, PNCounterState{inc: counts("B", 3), dec: counts()}, true, 3},
+		{"only the decrements grow", 2, 0, PNCounterState{inc: counts(), dec: counts("B", 1)}, true, 1},
+		{"both sides behind", 2, 1, PNCounterState{inc: counts("A", 1), dec: counts("A", 1)}, false, 1},
+		{"increments behind, decrements ahead", 2, 1, PNCounterState{inc: counts("A", 1), dec: counts("A", 2)}, true, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := NewPNCounter("A")
+			if tc.inc > 0 {
+				a.IncrementBy(tc.inc)
+			}
+			if tc.dec > 0 {
+				a.DecrementBy(tc.dec)
+			}
+			changed, err := a.Merge(tc.in)
+			if err != nil {
+				t.Fatalf("a counter refused a merge: %v", err)
+			}
+			if changed != tc.changed {
+				t.Fatalf("Merge reported changed=%v, want %v", changed, tc.changed)
+			}
+			if got := a.Value(); got != tc.value {
+				t.Fatalf("Value() = %d, want %d", got, tc.value)
+			}
+		})
+	}
+}
 
 func TestDeltaPNCounter(t *testing.T) {
 	// Delta exchange converges, and Value is signed (can go negative).

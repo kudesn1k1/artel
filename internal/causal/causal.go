@@ -1,6 +1,12 @@
 package causal
 
-import "sort"
+import (
+	"errors"
+	"maps"
+	"sort"
+)
+
+var ErrGap = errors.New("causal: delta skips ahead of the context")
 
 type Dot struct {
 	Replica string
@@ -42,7 +48,19 @@ func (ds DotSet) Contains(d Dot) bool {
 	return ok
 }
 
+func (ds DotSet) Clone() DotSet {
+	return maps.Clone(ds)
+}
+
 type DotMap[T comparable] map[T]DotSet
+
+func (dm DotMap[T]) Clone() DotMap[T] {
+	m := make(DotMap[T], len(dm))
+	for k, v := range dm {
+		m[k] = v.Clone()
+	}
+	return m
+}
 
 type CausalContext struct {
 	VV   VersionVector
@@ -105,38 +123,57 @@ func (c CausalContext) Compact() bool {
 	return len(c.Dots) == 0
 }
 
-func Join[T comparable](aStore DotMap[T], aCC CausalContext, bStore DotMap[T], bCC CausalContext) (DotMap[T], CausalContext) {
-	store := make(DotMap[T], len(aStore)+len(bStore))
-	keep := func(val T, dot Dot) {
-		if _, exists := store[val]; !exists {
-			store[val] = make(DotSet)
-		}
-		store[val][dot] = struct{}{}
+func (c CausalContext) Clone() CausalContext {
+	return CausalContext{
+		VV:   maps.Clone(c.VV),
+		Dots: c.Dots.Clone(),
 	}
+}
 
-	for val, dots := range bStore {
+func (c CausalContext) Equal(other CausalContext) bool {
+	return maps.Equal(c.VV, other.VV) && maps.Equal(c.Dots, other.Dots)
+}
+
+func Join[T comparable](aStore DotMap[T], aCC CausalContext, bStore DotMap[T], bCC CausalContext) DotMap[T] {
+	store := aStore.Clone()
+	JoinInto(store, aCC, bStore, bCC)
+	return store
+}
+
+// JoinInto joins sourceStore into dst, mutating dst in-place. nil dst panics
+func JoinInto[T comparable](dst DotMap[T], dstCC CausalContext, sourceStore DotMap[T], sourceCC CausalContext) bool {
+	changed := false
+
+	for val, dots := range sourceStore {
 		for dot := range dots {
-			if _, ok := aStore[val][dot]; ok {
-				keep(val, dot)
+			if _, ok := dst[val][dot]; ok {
 				continue
 			}
-			if !aCC.Contains(dot) {
-				keep(val, dot)
+			if !dstCC.Contains(dot) {
+				if _, exists := dst[val]; !exists {
+					dst[val] = make(DotSet)
+				}
+				dst[val][dot] = struct{}{}
+
+				changed = true
 			}
 		}
 	}
 
-	for val, dots := range aStore {
+	for val, dots := range dst {
 		for dot := range dots {
-			if _, ok := bStore[val][dot]; ok {
-				keep(val, dot)
+			if _, ok := sourceStore[val][dot]; ok {
 				continue
 			}
-			if !bCC.Contains(dot) {
-				keep(val, dot)
+			if sourceCC.Contains(dot) {
+				changed = true
+				delete(dst[val], dot)
+				if len(dst[val]) == 0 {
+					delete(dst, val)
+				}
 			}
 		}
 	}
 
-	return store, aCC.Join(bCC)
+	return changed
 }

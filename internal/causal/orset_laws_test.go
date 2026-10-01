@@ -1,6 +1,7 @@
 package causal_test
 
 import (
+	"errors"
 	"slices"
 	"testing"
 
@@ -120,18 +121,28 @@ func TestORSetJoinLaws(t *testing.T) {
 		requireSameBytes(t, "decoded x ⊔ y", back.Join(y), x.Join(y))
 	}))
 	// Merge is the join guarded by the causal check: either the delta gets
-	// in whole and the state is the join, or it is refused whole, counted,
+	// in whole, the state is the join, and Merge reports a change exactly
+	// when the state moved; or it is refused whole with an error, counted,
 	// and the state is untouched.
 	t.Run("merge is the join or nothing", rapid.MakeCheck(func(t *rapid.T) {
 		reps, pool := genWorld(t)
 		r := reps[rapid.IntRange(0, len(reps)-1).Draw(t, "replica")]
 		d := pick(t, pool, "d")
 		before, rejected := r.State(), r.Rejected()
-		r.Merge(d)
+		changed, err := r.Merge(d)
 		switch r.Rejected() {
 		case rejected:
+			if err != nil {
+				t.Fatalf("Merge applied d, yet returned %v", err)
+			}
 			requireSameBytes(t, "accepted: state = state ⊔ d", r.State(), before.Join(d))
+			if moved := !slices.Equal(bytesOf(t, r.State()), bytesOf(t, before)); changed != moved {
+				t.Fatalf("Merge reported changed=%v, but the state moved=%v", changed, moved)
+			}
 		case rejected + 1:
+			if !errors.Is(err, causal.ErrGap) || changed {
+				t.Fatalf("a refusal returned (%v, %v), want (false, an error wrapping causal.ErrGap)", changed, err)
+			}
 			requireSameBytes(t, "refused: state unchanged", r.State(), before)
 		default:
 			t.Fatalf("Rejected() went from %d to %d on one Merge", rejected, r.Rejected())

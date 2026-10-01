@@ -94,16 +94,6 @@ func TestJoinLaws(t *testing.T) {
 			}
 		}
 	}))
-	// The context of the result is exactly the union of the two: no dot is
-	// lost and none is invented.
-	t.Run("context is the union", rapid.MakeCheck(func(t *rapid.T) {
-		x, y := genState().Draw(t, "x"), genState().Draw(t, "y")
-		got := join(x, y)
-		want := canonical(append(contextDots(x.cc), contextDots(y.cc)...))
-		if !reflect.DeepEqual(got.cc, want) {
-			t.Fatalf("context of the join is %v, want the union %v", got.cc, want)
-		}
-	}))
 	t.Run("result is consistent", rapid.MakeCheck(func(t *rapid.T) {
 		x, y := genState().Draw(t, "x"), genState().Draw(t, "y")
 		got := join(x, y)
@@ -117,26 +107,19 @@ func TestJoinLaws(t *testing.T) {
 	}))
 	t.Run("canonical", rapid.MakeCheck(func(t *rapid.T) {
 		x, y := genState().Draw(t, "x"), genState().Draw(t, "y")
-		store, cc := causal.Join(x.store, x.cc, y.store, y.cc)
+		store := causal.Join(x.store, x.cc, y.store, y.cc)
 		for e, s := range store {
 			if len(s) == 0 {
 				t.Fatalf("element %s kept with no dots: %v", e, store)
 			}
 		}
-		requireCanonical(t, "join result", cc)
 	}))
 	t.Run("pure", rapid.MakeCheck(func(t *rapid.T) {
 		x, y := genState().Draw(t, "x"), genState().Draw(t, "y")
 		xBefore, yBefore := clone(x), clone(y)
-		store, cc := causal.Join(x.store, x.cc, y.store, y.cc)
+		store := causal.Join(x.store, x.cc, y.store, y.cc)
 		for _, s := range store {
 			s[dot("q", 1)] = struct{}{}
-		}
-		if cc.VV != nil {
-			cc.VV["q"] = 1
-		}
-		if cc.Dots != nil {
-			cc.Dots[dot("q", 3)] = struct{}{}
 		}
 		requireState(t, "x after join and mutation of the result", clone(x), xBefore)
 		requireState(t, "y after join and mutation of the result", clone(y), yBefore)

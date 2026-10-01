@@ -114,10 +114,17 @@ func (r *run) step(e queuedEvent) {
 			r.push(queuedEvent{at: r.now + r.s.Interval, kind: EventTick, node: e.node})
 		}
 	case EventDeliver:
-		r.send(e.node, node.Core().Deliver(e.msg))
+		envs, deliverErr := node.Core().Deliver(e.msg)
+		if deliverErr != nil {
+			r.trace.Events[row].Err = deliverErr.Error()
+		}
+		r.send(e.node, envs)
 		if e.reports {
-			var err error
-			if !e.acked {
+			// The report carries what the receiver answered. A lost ack
+			// turns only a success into a failure: a refusal confirms
+			// nothing, so there is no ack of it to lose.
+			err := deliverErr
+			if err == nil && !e.acked {
 				err = errAckLost
 			}
 			r.push(resultAt(r.now, e.peer, e.node, e.msg, err, e.sent))

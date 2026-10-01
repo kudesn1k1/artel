@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"math"
 	"net"
 	"net/http"
+	"reflect"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -18,8 +20,8 @@ import (
 )
 
 // Contract tests for the real-network transport. Everything the engine relies on
-// goes through this file: the envelope survives the wire byte for byte, a
-// handler's error travels back to the sender as the in-band ACK, and an
+// goes through this file: the envelope and its header survive the wire byte for
+// byte, a handler's error comes back to the sender as the error of Send, and an
 // unreachable peer is reported rather than swallowed.
 
 // freeAddr reserves a loopback port and hands it back, so parallel runs and busy
@@ -142,8 +144,34 @@ func TestHTTPCarriesAPullWithNoPayload(t *testing.T) {
 	}
 }
 
-// The engine treats a successful Send as the acknowledgement that the peer
-// processed the message. A handler that fails must therefore surface as an error
+// The protocol's header rides in the JSON envelope. Epochs are random 64-bit
+// numbers, so these have the top bit set: a transport that passed numbers
+// through a float would round them.
+func TestHTTPCarriesTheProtocolHeader(t *testing.T) {
+	addrB := freeAddr(t)
+	b := serveRecorder(t, "B", addrB, nil)
+
+	a := NewHTTP("A", freeAddr(t), map[string]string{"B": "http://" + addrB})
+	t.Cleanup(func() { _ = a.Close() })
+
+	sent := []artel.Message{
+		{From: "A", Kind: artel.KindPush, Epoch: math.MaxUint64 - 1, PeerEpoch: 1<<63 + 12345, Lo: 3, Hi: 9, Payload: []byte("{}")},
+		{From: "A", Kind: artel.KindAck, Epoch: 1<<63 + 1, PeerEpoch: math.MaxUint64, Hi: 1<<53 + 1},
+	}
+	for _, m := range sent {
+		if err := a.Send(context.Background(), "B", m); err != nil {
+			t.Fatalf("send %v: %v", m.Kind, err)
+		}
+	}
+
+	got := b.received()
+	if !reflect.DeepEqual(got, sent) {
+		t.Fatalf("header mangled on the wire:\n got  %+v\n want %+v", got, sent)
+	}
+}
+
+// HTTP waits for the handler before it answers, so it can report honestly: a
+// handler that fails must surface as an error
 // on the sender's side, not be swallowed by a 200.
 func TestHTTPHandlerErrorReachesTheSender(t *testing.T) {
 	addrB := freeAddr(t)

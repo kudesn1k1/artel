@@ -91,10 +91,24 @@ func (s PNCounterState) Join(other PNCounterState) PNCounterState {
 }
 
 // Merge folds an incoming state or delta into the counter.
-func (p *PNCounter) Merge(other PNCounterState) {
+func (p *PNCounter) Merge(other PNCounterState) (changed bool, err error) {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
-	p.state = p.state.Join(other)
+
+	for k, v := range other.inc {
+		if v > p.state.inc[k] {
+			p.state.inc[k] = v
+			changed = true
+		}
+	}
+
+	for k, v := range other.dec {
+		if v > p.state.dec[k] {
+			p.state.dec[k] = v
+			changed = true
+		}
+	}
+	return
 }
 
 // State returns a snapshot of the full state.
@@ -111,7 +125,10 @@ func (p *PNCounter) State() PNCounterState {
 func (p *PNCounter) Delta() PNCounterState {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
-	return p.delta // works assuming that delta is never mutated
+	return PNCounterState{
+		inc: maps.Clone(p.delta.inc),
+		dec: maps.Clone(p.delta.dec),
+	}
 }
 
 // FlushDelta returns the changes made locally since the last call and starts
@@ -119,7 +136,7 @@ func (p *PNCounter) Delta() PNCounterState {
 func (p *PNCounter) FlushDelta() PNCounterState {
 	p.mutex.Lock()
 	defer p.mutex.Unlock()
-	delta := p.delta // works assuming that delta is never mutated
+	delta := p.delta
 	p.delta = PNCounterState{
 		inc: make(map[string]uint64),
 		dec: make(map[string]uint64),

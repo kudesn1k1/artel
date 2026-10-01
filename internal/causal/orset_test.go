@@ -3,6 +3,7 @@ package causal_test
 import (
 	"bytes"
 	"cmp"
+	"errors"
 	"fmt"
 	"reflect"
 	"slices"
@@ -78,6 +79,109 @@ func requireSameBytes(t failer, what string, got, want orsetState) {
 	if g, w := bytesOf(t, got), bytesOf(t, want); !bytes.Equal(g, w) {
 		t.Fatalf("%s:\n got  %s\n want %s", what, g, w)
 	}
+}
+
+// requireMerge merges x into r and checks that it was applied and reported
+// the change it should.
+func requireMerge(t failer, what string, r *orset, x orsetState, changed bool) {
+	if h, ok := t.(interface{ Helper() }); ok {
+		h.Helper()
+	}
+	got, err := r.Merge(x)
+	if err != nil {
+		t.Fatalf("%s: Merge refused: %v", what, err)
+	}
+	if got != changed {
+		t.Fatalf("%s: Merge reported changed=%v, want %v", what, got, changed)
+	}
+}
+
+// Merge says whether the join moved the state, and for the set that is more
+// than a new element. Removing an element that is live here is a change even
+// when every dot the removal names is already in this replica's context. So
+// is the removal of an add this replica never saw: no element appears, but
+// the context now knows the add and will drop it if it arrives; a replica
+// that called this "no change" would never pass the removal on.
+func TestORSetMergeReportsChange(t *testing.T) {
+	t.Run("a fresh add", func(t *testing.T) {
+		a, b := newSet("a"), newSet("b")
+		a.Add("x")
+		requireMerge(t, "the add", b, a.FlushDelta(), true)
+		requireElements(t, "b", b, "x")
+	})
+	t.Run("the same delta again", func(t *testing.T) {
+		a, b := newSet("a"), newSet("b")
+		a.Add("x")
+		d := a.FlushDelta()
+		requireMerge(t, "the add", b, d, true)
+		requireMerge(t, "the add again", b, d, false)
+		requireElements(t, "b", b, "x")
+	})
+	t.Run("a removal that kills a live element", func(t *testing.T) {
+		a, b := newSet("a"), newSet("b")
+		a.Add("x")
+		requireMerge(t, "the add", b, a.FlushDelta(), true)
+		a.Remove("x")
+		removal := a.FlushDelta() // names only a dot b already has in its context
+		requireMerge(t, "the removal", b, removal, true)
+		requireElements(t, "b", b)
+		requireMerge(t, "the removal again", b, removal, false)
+	})
+	t.Run("a removal of an add never seen", func(t *testing.T) {
+		a, c := newSet("a"), newSet("c")
+		a.Add("x")
+		a.Remove("x")
+		folded := a.FlushDelta() // the add and its removal in one delta: no element, one dot of context
+		requireMerge(t, "the folded delta", c, folded, true)
+		requireElements(t, "c", c)
+		requireSameBytes(t, "c after the folded delta", c.State(), a.State())
+		requireMerge(t, "the folded delta again", c, folded, false)
+	})
+	t.Run("a delta with a gap is refused whole", func(t *testing.T) {
+		a, c := newSet("a"), newSet("c")
+		a.Add("x")
+		_ = a.FlushDelta() // lost on the way to c
+		a.Add("y")
+		later := a.FlushDelta()
+		c.Add("z")
+		before := bytesOf(t, c.State())
+
+		changed, err := c.Merge(later)
+		if !errors.Is(err, causal.ErrGap) {
+			t.Fatalf("Merge returned %v, want an error wrapping causal.ErrGap", err)
+		}
+		if changed {
+			t.Fatal("a refused merge reported a change")
+		}
+		if got := bytesOf(t, c.State()); !bytes.Equal(got, before) {
+			t.Fatalf("a refused merge changed the state:\n was %s\n now %s", before, got)
+		}
+		requireElements(t, "c after the refusal", c, "z")
+		requireRejected(t, "c", c, 1)
+
+		requireMerge(t, "a's full state", c, a.State(), true)
+		requireElements(t, "c after the full state", c, "x", "y", "z")
+		requireRejected(t, "c", c, 1)
+	})
+	t.Run("snapshots taken before a merge keep still", func(t *testing.T) {
+		a, b := newSet("a"), newSet("b")
+		b.Add("z")
+		requireMerge(t, "b's state into a", a, b.State(), true)
+		a.Remove("z")
+		a.Add("w")
+		d := a.FlushDelta() // kills b's z and adds w
+
+		state, delta := b.State(), b.Delta()
+		stateBefore, deltaBefore := bytesOf(t, state), bytesOf(t, delta)
+		requireMerge(t, "the delta", b, d, true)
+		requireElements(t, "b", b, "w")
+		if got := bytesOf(t, state); !bytes.Equal(got, stateBefore) {
+			t.Fatalf("a state taken before the merge moved:\n was %s\n now %s", stateBefore, got)
+		}
+		if got := bytesOf(t, delta); !bytes.Equal(got, deltaBefore) {
+			t.Fatalf("a delta taken before the merge moved:\n was %s\n now %s", deltaBefore, got)
+		}
+	})
 }
 
 func TestORSetAddRemove(t *testing.T) {

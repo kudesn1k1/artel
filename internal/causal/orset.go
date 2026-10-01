@@ -35,7 +35,8 @@ func NewORSetState[T comparable]() ORSetState[T] {
 // An element survives while one of its dots does, and a dot survives unless
 // the other side has seen it and no longer holds it.
 func (s ORSetState[T]) Join(o ORSetState[T]) ORSetState[T] {
-	state, cc := Join(s.store, s.cc, o.store, o.cc)
+	state := Join(s.store, s.cc, o.store, o.cc)
+	cc := s.cc.Join(o.cc)
 	return ORSetState[T]{state, cc}
 }
 
@@ -43,6 +44,13 @@ func (s ORSetState[T]) Join(o ORSetState[T]) ORSetState[T] {
 // an empty causal context.
 func (s ORSetState[T]) IsBottom() bool {
 	return len(s.store) == 0 && len(s.cc.VV) == 0 && len(s.cc.Dots) == 0
+}
+
+func (s ORSetState[T]) Clone() ORSetState[T] {
+	return ORSetState[T]{
+		store: s.store.Clone(),
+		cc:    s.cc.Clone(),
+	}
 }
 
 // ORSet is an add-wins observed-remove set: a Remove undoes only the adds
@@ -71,30 +79,32 @@ func NewORSet[T comparable](id string) *ORSet[T] {
 // and counted by [ORSet.Rejected]: the set does not change, and the delta
 // has to arrive again once the gap is filled. A full state is never
 // refused.
-func (o *ORSet[T]) Merge(other ORSetState[T]) {
+func (o *ORSet[T]) Merge(other ORSetState[T]) (changed bool, err error) {
 	o.mutex.Lock()
 	defer o.mutex.Unlock()
-
-	state := o.state.Join(other)
-	if !state.cc.Compact() {
+	newCC := o.state.cc.Join(other.cc)
+	if !newCC.Compact() {
 		o.rejected++
-		return
+		return false, ErrGap
 	}
-	o.state = state
+	storeChanged := JoinInto(o.state.store, o.state.cc, other.store, other.cc)
+	changed = storeChanged || !o.state.cc.Equal(newCC)
+	o.state.cc = newCC
+	return changed, nil
 }
 
 // State returns the full state of the set.
 func (o *ORSet[T]) State() ORSetState[T] {
 	o.mutex.Lock()
 	defer o.mutex.Unlock()
-	return o.state
+	return o.state.Clone()
 }
 
 // Delta returns the changes made locally since the last FlushDelta.
 func (o *ORSet[T]) Delta() ORSetState[T] {
 	o.mutex.Lock()
 	defer o.mutex.Unlock()
-	return o.delta
+	return o.delta.Clone()
 }
 
 // FlushDelta returns the changes made locally since the last call and starts
@@ -127,8 +137,10 @@ func (o *ORSet[T]) Add(e T) {
 			Dots: old,
 		},
 	}
-	o.state = o.state.Join(delta)
-	o.delta = o.delta.Join(delta)
+	JoinInto(o.state.store, o.state.cc, delta.store, delta.cc)
+	JoinInto(o.delta.store, o.delta.cc, delta.store, delta.cc)
+	o.state.cc = o.state.cc.Join(delta.cc)
+	o.delta.cc = o.delta.cc.Join(delta.cc)
 }
 
 // Remove takes e out of the set. Adds of e this replica has not yet seen
@@ -136,7 +148,7 @@ func (o *ORSet[T]) Add(e T) {
 func (o *ORSet[T]) Remove(e T) {
 	o.mutex.Lock()
 	defer o.mutex.Unlock()
-	observedDots := o.state.store[e]
+	observedDots := o.state.store[e].Clone()
 
 	delta := ORSetState[T]{
 		cc: CausalContext{

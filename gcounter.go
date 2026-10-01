@@ -61,7 +61,6 @@ func NewGCounter(id string) *GCounter {
 
 // Join merges two states into a new one, taking the higher count per replica.
 func (s GCounterState) Join(other GCounterState) GCounterState {
-	//TODO: try to reduce allocations
 	out := make(map[string]uint64, len(s.values)+len(other.values))
 	maps.Copy(out, s.values)
 	for k, v := range other.values {
@@ -71,10 +70,17 @@ func (s GCounterState) Join(other GCounterState) GCounterState {
 }
 
 // Merge folds an incoming state or delta into the counter.
-func (g *GCounter) Merge(other GCounterState) {
+func (g *GCounter) Merge(other GCounterState) (changed bool, err error) {
 	g.mutex.Lock()
 	defer g.mutex.Unlock()
-	g.state = g.state.Join(other)
+
+	for k, v := range other.values {
+		if v > g.state.values[k] {
+			g.state.values[k] = v
+			changed = true
+		}
+	}
+	return
 }
 
 // State returns a snapshot of the full state.
@@ -88,7 +94,7 @@ func (g *GCounter) State() GCounterState {
 func (g *GCounter) Delta() GCounterState {
 	g.mutex.Lock()
 	defer g.mutex.Unlock()
-	return g.delta // works assuming that delta is never mutated
+	return GCounterState{maps.Clone(g.delta.values)}
 }
 
 // FlushDelta returns the increments made locally since the last call and
@@ -107,6 +113,7 @@ func (g *GCounter) IncrementBy(x uint64) {
 	defer g.mutex.Unlock()
 
 	g.state.values[g.id] += x
+	//TODO: consider updating delta inline
 	g.delta = g.delta.Join(GCounterState{values: map[string]uint64{g.id: g.state.values[g.id]}}) // could just do max inline but decided to make proper join of deltas
 }
 

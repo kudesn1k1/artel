@@ -93,7 +93,10 @@ func (r *refCore[S, R]) Tick() []artel.Envelope {
 	return envs
 }
 
-func (r *refCore[S, R]) Deliver(msg artel.Message) []artel.Envelope {
+// Deliver swallows a refusal of Merge, as the hybrid always did: reporting it
+// would make the sender resend the refused delta and change the hybrid this
+// core stands for.
+func (r *refCore[S, R]) Deliver(msg artel.Message) ([]artel.Envelope, error) {
 	if msg.Kind != artel.KindPush {
 		panic("simtest: push-only core received a non-push message")
 	}
@@ -102,8 +105,8 @@ func (r *refCore[S, R]) Deliver(msg artel.Message) []artel.Envelope {
 	if err != nil {
 		panic(fmt.Errorf("simtest: failed to decode payload: %w", err))
 	}
-	r.local.Merge(state)
-	return nil
+	_, _ = r.local.Merge(state)
+	return nil, nil
 }
 func (r *refCore[S, R]) SendResult(to string, kind artel.Kind, err error) {
 	if kind != artel.KindPush {

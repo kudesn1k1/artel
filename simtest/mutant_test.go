@@ -90,7 +90,11 @@ func newMutantCounter(id string, m mutantMerge) *mutantCounter {
 
 func (c *mutantCounter) State() mutantState { return c.state.Join(mutantState{}) }
 
-func (c *mutantCounter) Merge(o mutantState) { c.state = c.state.Join(o) }
+func (c *mutantCounter) Merge(o mutantState) (bool, error) {
+	before := c.state
+	c.state = c.state.Join(o)
+	return !maps.Equal(before.v, c.state.v), nil
+}
 
 func (c *mutantCounter) Delta() mutantState { return c.delta }
 

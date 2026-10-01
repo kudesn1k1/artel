@@ -5,19 +5,47 @@ import (
 	"testing"
 )
 
-// RED spec for the delta-state GCounter (M1). Target API (you implement gcounter.go):
-//
-//	NewGCounter(id string) *GCounter
-//	(*GCounter) Increment()                 // return is free — domain value or void
-//	(*GCounter) Value() uint64
-//	(*GCounter) State() GCounterState        // full state (cheap accessor)
-//	(*GCounter) Merge(other GCounterState)   // join — handles full state AND a delta
-//	(*GCounter) Delta() GCounterState        // accumulated delta-group to ship
-//	(*GCounter) ResetDelta()                 // clear buffer to ⊥ after a send
-//
-// Also add: var _ crdt.DeltaReplica[GCounterState] = (*GCounter)(nil)
+// Tests for the delta-state GCounter: exchanging deltas converges like
+// exchanging states, the delta buffer collapses and drains, Join is pure, and
+// Merge says whether it moved the state.
 
 func sameState(a, b GCounterState) bool { return reflect.DeepEqual(a, b) }
+
+// Merge says whether the join moved the state: a count the replica has not
+// reached yet is a change, a count it already holds or exceeds is not. A
+// counter never refuses.
+func TestGCounterMergeReportsChange(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		mine    uint64            // what replica A has counted itself before the merge
+		in      map[string]uint64 // the incoming state or delta
+		changed bool
+		value   uint64
+	}{
+		{"a replica it has never heard of", 0, map[string]uint64{"B": 1}, true, 1},
+		{"a count it already exceeds", 2, map[string]uint64{"A": 1}, false, 2},
+		{"a count it already holds", 2, map[string]uint64{"A": 2}, false, 2},
+		{"a count ahead of its own", 2, map[string]uint64{"A": 3}, true, 3},
+		{"one entry behind, one ahead", 2, map[string]uint64{"A": 1, "B": 4}, true, 6},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := NewGCounter("A")
+			if tc.mine > 0 {
+				a.IncrementBy(tc.mine)
+			}
+			changed, err := a.Merge(GCounterState{tc.in})
+			if err != nil {
+				t.Fatalf("a counter refused a merge: %v", err)
+			}
+			if changed != tc.changed {
+				t.Fatalf("Merge reported changed=%v, want %v", changed, tc.changed)
+			}
+			if got := a.Value(); got != tc.value {
+				t.Fatalf("Value() = %d, want %d", got, tc.value)
+			}
+		})
+	}
+}
 
 func TestDeltaGCounter(t *testing.T) {
 	// Shipping+joining the DELTA (not the full state) must converge identically.
