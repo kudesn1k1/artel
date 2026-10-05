@@ -98,6 +98,24 @@ func (c *countingLink) waitForAttempts(t *testing.T, n int64) {
 	waitFor(t, fmt.Sprintf("%d more send attempts", n), func() bool { return c.attempts.Load() >= target })
 }
 
+// pullAnswered closes answered once a pull to peer returns nil. Over
+// InProcess the peer answers inside its handler, so by then the answer has
+// been merged.
+type pullAnswered struct {
+	artel.Transport
+	peer     string
+	answered chan struct{}
+	once     sync.Once
+}
+
+func (p *pullAnswered) Send(ctx context.Context, peerID string, m artel.Message) error {
+	err := p.Transport.Send(ctx, peerID, m)
+	if err == nil && peerID == p.peer && m.Kind == artel.KindPull {
+		p.once.Do(func() { close(p.answered) })
+	}
+	return err
+}
+
 // cutLink fails every send to the named peers and lets the rest through.
 type cutLink struct {
 	artel.Transport
@@ -243,14 +261,27 @@ func TestLiveRestartCatchesUpUnderChaos(t *testing.T) {
 // A stops, and the convergence oracle, told that A is dead, sees B and C
 // disagree. This is the documented limit of the protocol, not a defect of
 // the engine: a relaying protocol would carry the update from B.
+//
+// A writes only after C's start-up pull to B has been answered: B answers a
+// pull with its whole state, so an answer that came after A's write would
+// carry the update.
 func TestLiveOriginDiesAfterPartialDissemination(t *testing.T) {
 	ids := []string{"A", "B", "C"}
 	reg := transport.NewInProcessRegistry()
 	a := startCounter(t, "A", "A", cutLink{transport.NewInProcess("A", peersOf(ids, "A"), reg), map[string]bool{"C": true}})
 	b := startCounter(t, "B", "B", transport.NewInProcess("B", peersOf(ids, "B"), reg))
-	cLink := &countingLink{Transport: transport.NewInProcess("C", peersOf(ids, "C"), reg)}
+	pulled := &pullAnswered{Transport: transport.NewInProcess("C", peersOf(ids, "C"), reg), peer: "B", answered: make(chan struct{})}
+	cLink := &countingLink{Transport: pulled}
 	c := startCounter(t, "C", "C", cLink)
 
+	waitFor(t, "C's start-up pull to B to be answered", func() bool {
+		select {
+		case <-pulled.answered:
+			return true
+		default:
+			return false
+		}
+	})
 	a.rep.IncrementBy(4)
 	waitFor(t, "B to receive A's update", func() bool { return b.rep.Value() == 4 })
 	if err := a.engine.Stop(context.Background()); err != nil {
