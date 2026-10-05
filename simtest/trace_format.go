@@ -12,7 +12,7 @@ import (
 
 // traceFormat versions the JSONL layout: bump it when Event or the header
 // changes shape.
-const traceFormat = 1
+const traceFormat = 2
 
 type traceHeader struct {
 	Format   int    `json:"format"`
@@ -73,7 +73,9 @@ const laneGutter = 2
 // String renders the trace as swim lanes: one column per node, one line per
 // event, virtual time on the left. #N tags a message by its send row — on the
 // send itself and on every row about it — so copies, drops and outcomes pair
-// up by eye under reorder and dup. Meant for eyes; the JSONL is the format.
+// up by eye under reorder and dup. A message with a header shows the run of
+// deltas it carries (lo..hi), an ack how far it confirms (..hi), and a crash
+// or restart its incarnation. Meant for eyes; the JSONL is the format.
 func (t Trace) String() string {
 	var ids []string
 	lane := map[string]int{}
@@ -116,6 +118,12 @@ func (t Trace) String() string {
 // error text, which may overflow its lane (there is one cell per line).
 func cell(e Event) (head, tail string) {
 	msg := e.MsgKind
+	switch {
+	case e.MsgKind == "ack":
+		msg += fmt.Sprintf(" ..%d", e.Hi)
+	case e.Hi > 0:
+		msg += fmt.Sprintf(" %d..%d", e.Lo, e.Hi)
+	}
 	if e.Size > 0 {
 		msg = fmt.Sprintf("%s(%dB)", msg, e.Size)
 	}
@@ -134,6 +142,8 @@ func cell(e Event) (head, tail string) {
 		head = fmt.Sprintf("%s %s →%s #%d %s", e.Kind, msg, e.Peer, e.Sent, outcome)
 	case EventOp:
 		head = fmt.Sprintf("%s %s", e.Kind, e.Op)
+	case EventCrash, EventRestart:
+		head = fmt.Sprintf("%s inc=%d", e.Kind, e.Inc)
 	default:
 		head = string(e.Kind)
 	}

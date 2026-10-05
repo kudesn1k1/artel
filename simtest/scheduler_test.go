@@ -24,15 +24,23 @@ import (
 // counts pings; SendResult only counts outcomes (a fire-and-forget core).
 // With sized set, the k-th ping carries a k-byte payload, so Event.Size
 // becomes a message identity in the trace (anomaly tests: reorder, bounds).
+// With header set, every ping carries a protocol-shaped header: Epoch is the
+// node's incarnation, PeerEpoch the epoch last heard from that peer, and
+// [Lo, Hi) counts the pings this node has sent that peer, so every header
+// field is non-zero from the second ping on.
 type pingCore struct {
-	self  string
-	peers []string
-	sized bool
-	kind  artel.Kind // what the pings are sent as (zero = KindPush)
-	sent  int
-	pings int
-	oks   int
-	errs  int
+	self   string
+	peers  []string
+	sized  bool
+	kind   artel.Kind // what the pings are sent as (zero = KindPush)
+	header bool
+	inc    int
+	sentTo map[string]uint64
+	heard  map[string]uint64
+	sent   int
+	pings  int
+	oks    int
+	errs   int
 	// resultKinds records the Kind reported by every SendResult call, so a
 	// test can check that a failed pull is reported as a pull.
 	resultKinds []artel.Kind
@@ -46,12 +54,23 @@ func (c *pingCore) Tick() []artel.Envelope {
 			c.sent++
 			msg.Payload = make([]byte, c.sent)
 		}
+		if c.header {
+			c.sentTo[p]++
+			msg.Epoch, msg.PeerEpoch = uint64(c.inc), c.heard[p]
+			msg.Lo, msg.Hi = c.sentTo[p]-1, c.sentTo[p]
+		}
 		out = append(out, artel.Envelope{To: p, Msg: msg})
 	}
 	return out
 }
 
-func (c *pingCore) Deliver(artel.Message) ([]artel.Envelope, error) { c.pings++; return nil, nil }
+func (c *pingCore) Deliver(m artel.Message) ([]artel.Envelope, error) {
+	c.pings++
+	if c.header {
+		c.heard[m.From] = m.Epoch
+	}
+	return nil, nil
+}
 
 func (c *pingCore) SendResult(_ string, kind artel.Kind, err error) {
 	c.resultKinds = append(c.resultKinds, kind)
@@ -79,13 +98,17 @@ func (n *pingNode) Observe() Observation {
 // pingSubject keeps every node it creates (creation order, n0 first) so
 // tests can read core counters after Run.
 type pingSubject struct {
-	sized bool
-	kind  artel.Kind
-	nodes []*pingNode
+	sized  bool
+	header bool
+	kind   artel.Kind
+	nodes  []*pingNode
 }
 
-func (s *pingSubject) NewNode(id string, _ int, peers []string) Node {
-	n := &pingNode{core: &pingCore{self: id, peers: peers, sized: s.sized, kind: s.kind}}
+func (s *pingSubject) NewNode(id string, inc int, peers []string) Node {
+	n := &pingNode{core: &pingCore{
+		self: id, peers: peers, sized: s.sized, kind: s.kind,
+		header: s.header, inc: inc, sentTo: map[string]uint64{}, heard: map[string]uint64{},
+	}}
 	s.nodes = append(s.nodes, n)
 	return n
 }

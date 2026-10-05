@@ -1,6 +1,7 @@
 package simtest
 
 import (
+	"maps"
 	"slices"
 )
 
@@ -15,6 +16,8 @@ const (
 	EventDrop       EventKind = "drop"
 	EventDup        EventKind = "dup"
 	EventSendResult EventKind = "sendresult"
+	EventCrash      EventKind = "crash"
+	EventRestart    EventKind = "restart"
 	EventObserve    EventKind = "observe"
 )
 
@@ -27,10 +30,10 @@ const (
 // Node and Peer are protocol ids ("n0".."n{k-1}", the stable "n%d" mapping of
 // scenario indexes): the trace records protocol history, and the protocol
 // addresses peers by string. Node is the node in whose history the event
-// lives: the actor for tick/op/send, the receiver for deliver, the sender
-// learning the outcome for sendresult, and the sender whose message the
-// network dropped or duplicated for drop/dup (a verdict on a send keeps the
-// send's shape). Peer is empty when the event has no counterparty.
+// lives: the actor for tick/op/send/crash/restart, the receiver for deliver,
+// the sender learning the outcome for sendresult, and the sender whose
+// message the network dropped or duplicated for drop/dup (a verdict on a send
+// keeps the send's shape). Peer is empty when the event has no counterparty.
 type Event struct {
 	T    Dur       `json:"t"`
 	Seq  uint64    `json:"seq"`
@@ -40,8 +43,18 @@ type Event struct {
 	// MsgKind and Size describe a carried message without interpreting it:
 	// the harness is CRDT-blind, payload bytes are reproduced by the
 	// seed, and size alone separates a full-state answer from a small delta.
-	MsgKind string `json:"msg_kind,omitempty"` // artel kind on the wire: "push"/"pull"
+	MsgKind string `json:"msg_kind,omitempty"` // artel kind on the wire: "push", "pull" or "ack"
 	Size    int    `json:"size,omitempty"`     // payload bytes
+	// Epoch, PeerEpoch, Lo and Hi copy the carried message's header, so a
+	// reader sees which run of deltas went where, and for which incarnation,
+	// without decoding a payload.
+	Epoch     uint64 `json:"epoch,omitempty"`
+	PeerEpoch uint64 `json:"peer_epoch,omitempty"`
+	Lo        uint64 `json:"lo,omitempty"`
+	Hi        uint64 `json:"hi,omitempty"`
+	// Inc is the incarnation a lifecycle row is about: the one that died on
+	// crash, the one that started on restart.
+	Inc int `json:"inc,omitempty"`
 	// Sent links a row about a message (deliver, drop, dup, sendresult) to the
 	// send row it is about: that send's Seq. A send is never row 0 — every
 	// trace opens with a tick — so zero means "not about a message".
@@ -63,36 +76,47 @@ func (t *Trace) add(e Event) int {
 }
 
 // History distils the trace for oracles: the nodes (one observe row each),
-// the accepted ops and every delivery with its send link. Crashed is empty —
-// the simulator has no crashes; a history built by hand names them.
+// the accepted ops, every send, every delivery with its send link and the
+// receiver's refusal, the nodes whose last lifecycle row is a crash, the
+// nodes that ever restarted, and the instant of the observe rows.
 func (t Trace) History() History {
-	nodesMap := make(map[string]struct{})
-	ops := make([]Op, 0, len(t.Events))
-	dels := make([]Delivery, 0, len(t.Events))
+	nodes := make(map[string]struct{})
+	down := make(map[string]bool)
+	restarted := make(map[string]struct{})
+	h := History{
+		Ops:        make([]Op, 0, len(t.Events)),
+		Sends:      make([]Send, 0, len(t.Events)),
+		Deliveries: make([]Delivery, 0, len(t.Events)),
+	}
 
 	for _, ev := range t.Events {
-		if ev.Kind == EventObserve {
-			nodesMap[ev.Node] = struct{}{}
-		}
-
-		if ev.Kind == EventOp && ev.Err == "" {
-			ops = append(ops, Op{T: ev.T, Seq: ev.Seq, Node: ev.Node, Op: ev.Op})
-		}
-		if ev.Kind == EventDeliver {
-			dels = append(dels, Delivery{T: ev.T, Seq: ev.Seq, Sent: ev.Sent, From: ev.Peer, To: ev.Node, Kind: ev.MsgKind})
+		switch ev.Kind {
+		case EventObserve:
+			nodes[ev.Node] = struct{}{}
+			h.End = ev.T
+		case EventOp:
+			if ev.Err == "" {
+				h.Ops = append(h.Ops, Op{T: ev.T, Seq: ev.Seq, Node: ev.Node, Op: ev.Op})
+			}
+		case EventSend:
+			h.Sends = append(h.Sends, Send{T: ev.T, Seq: ev.Seq, From: ev.Node, To: ev.Peer, Kind: ev.MsgKind})
+		case EventDeliver:
+			h.Deliveries = append(h.Deliveries, Delivery{T: ev.T, Seq: ev.Seq, Sent: ev.Sent, From: ev.Peer, To: ev.Node, Kind: ev.MsgKind, Err: ev.Err})
+		case EventCrash:
+			down[ev.Node] = true
+		case EventRestart:
+			down[ev.Node] = false
+			restarted[ev.Node] = struct{}{}
 		}
 	}
 
-	nodes := make([]string, 0, len(nodesMap))
-	for n := range nodesMap {
-		nodes = append(nodes, n)
+	h.Nodes = slices.Sorted(maps.Keys(nodes))
+	h.Restarted = slices.Sorted(maps.Keys(restarted))
+	for n, d := range down {
+		if d {
+			h.Crashed = append(h.Crashed, n)
+		}
 	}
-	slices.Sort(nodes)
-
-	return History{
-		Nodes:      nodes,
-		Ops:        ops,
-		Deliveries: dels,
-		Crashed:    nil, // the simulator has no crashes; a history built by hand names them
-	}
+	slices.Sort(h.Crashed)
+	return h
 }

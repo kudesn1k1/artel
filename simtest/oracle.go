@@ -16,8 +16,11 @@ import (
 type History struct {
 	Nodes      []string   // the run's nodes
 	Ops        []Op       // accepted ops only: an op the subject refused is owed to nobody
+	Sends      []Send     // every message handed to the network, in trace order
 	Deliveries []Delivery // in trace order (ascending Seq) — the relay closure relies on it
-	Crashed    []string   // dead at the END of the run; what they did while alive stands
+	Crashed    []string   // dead at the END of the run, sorted; what they did while alive stands
+	Restarted  []string   // restarted at least once during the run, sorted
+	End        Dur        // the instant the run was observed
 }
 
 // Op is one accepted local mutation: Node applied Op at trace row Seq.
@@ -27,15 +30,23 @@ type Op struct {
 	Node, Op string
 }
 
-// Delivery is one message handed to a node: To received a Kind ("push" or
-// "pull") from From at trace row Seq; Sent is the row of the send it came
-// from. A push can carry state only if it was sent after that state existed,
-// so the oracles order by Sent — never by T, which cannot order rows within
-// one instant.
-type Delivery struct {
+// Send is one message handed to the network: From sent a Kind ("push",
+// "pull" or "ack") to To at trace row Seq.
+type Send struct {
 	T              Dur
-	Seq, Sent      uint64
+	Seq            uint64
 	From, To, Kind string
+}
+
+// Delivery is one message handed to a node: To received a Kind ("push",
+// "pull" or "ack") from From at trace row Seq; Sent is the row of the send it
+// came from, and Err is set when the receiver refused the message. A push can
+// carry state only if it was sent after that state existed, so the oracles
+// order by Sent — never by T, which cannot order rows within one instant.
+type Delivery struct {
+	T                   Dur
+	Seq, Sent           uint64
+	From, To, Kind, Err string
 }
 
 // Violation is one verdict: Oracle is the reporting oracle's Name, Detail

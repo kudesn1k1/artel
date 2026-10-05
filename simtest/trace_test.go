@@ -14,6 +14,7 @@ import (
 
 // goldenScenario: two nodes, one op, one drop window — every event kind but
 // dup shows up, and the whole trace is short enough to spell out by hand.
+// Run with header pings, the second round carries every header field.
 func goldenScenario() Scenario {
 	return Scenario{
 		Seed: 7, Nodes: 2, Topology: FullMesh(2), Interval: 10, Horizon: 12, Settle: 0,
@@ -24,11 +25,11 @@ func goldenScenario() Scenario {
 
 // The JSONL format is a replay artifact: the header names the scenario, then
 // one event per line in canonical field order; every row about a message
-// (deliver, drop, dup, sendresult) names its send row in "sent". Pinned
-// byte-for-byte.
+// (deliver, drop, dup, sendresult) carries the message's header and names its
+// send row in "sent". Pinned byte-for-byte.
 func TestWriteJSONLGolden(t *testing.T) {
 	s := goldenScenario()
-	res := Run(s, &pingSubject{})
+	res := Run(s, &pingSubject{header: true})
 
 	var buf bytes.Buffer
 	if err := res.Trace.WriteJSONL(&buf, s); err != nil {
@@ -50,28 +51,28 @@ func TestWriteJSONLGolden(t *testing.T) {
 	}
 	canonJSON, _ := json.Marshal(s)
 	sum := sha256.Sum256(canonJSON)
-	if header.Format != 1 || header.Seed != 7 || header.Nodes != 2 || header.Scenario != hex.EncodeToString(sum[:]) {
-		t.Fatalf("header %+v, want format=1 seed=7 nodes=2 sha256=%s", header, hex.EncodeToString(sum[:]))
+	if header.Format != 2 || header.Seed != 7 || header.Nodes != 2 || header.Scenario != hex.EncodeToString(sum[:]) {
+		t.Fatalf("header %+v, want format=2 seed=7 nodes=2 sha256=%s", header, hex.EncodeToString(sum[:]))
 	}
 
 	want := []string{
 		`{"t":0,"seq":0,"kind":"tick","node":"n0"}`,
-		`{"t":0,"seq":1,"kind":"send","node":"n0","peer":"n1","msg_kind":"push"}`,
+		`{"t":0,"seq":1,"kind":"send","node":"n0","peer":"n1","msg_kind":"push","epoch":1,"hi":1}`,
 		`{"t":0,"seq":2,"kind":"tick","node":"n1"}`,
-		`{"t":0,"seq":3,"kind":"send","node":"n1","peer":"n0","msg_kind":"push"}`,
-		`{"t":1,"seq":4,"kind":"deliver","node":"n1","peer":"n0","msg_kind":"push","sent":1}`,
-		`{"t":1,"seq":5,"kind":"deliver","node":"n0","peer":"n1","msg_kind":"push","sent":3}`,
-		`{"t":1,"seq":6,"kind":"sendresult","node":"n0","peer":"n1","msg_kind":"push","sent":1}`,
-		`{"t":1,"seq":7,"kind":"sendresult","node":"n1","peer":"n0","msg_kind":"push","sent":3}`,
+		`{"t":0,"seq":3,"kind":"send","node":"n1","peer":"n0","msg_kind":"push","epoch":1,"hi":1}`,
+		`{"t":1,"seq":4,"kind":"deliver","node":"n1","peer":"n0","msg_kind":"push","epoch":1,"hi":1,"sent":1}`,
+		`{"t":1,"seq":5,"kind":"deliver","node":"n0","peer":"n1","msg_kind":"push","epoch":1,"hi":1,"sent":3}`,
+		`{"t":1,"seq":6,"kind":"sendresult","node":"n0","peer":"n1","msg_kind":"push","epoch":1,"hi":1,"sent":1}`,
+		`{"t":1,"seq":7,"kind":"sendresult","node":"n1","peer":"n0","msg_kind":"push","epoch":1,"hi":1,"sent":3}`,
 		`{"t":5,"seq":8,"kind":"op","node":"n1","op":"noop"}`,
 		`{"t":10,"seq":9,"kind":"tick","node":"n0"}`,
-		`{"t":10,"seq":10,"kind":"send","node":"n0","peer":"n1","msg_kind":"push"}`,
-		`{"t":10,"seq":11,"kind":"drop","node":"n0","peer":"n1","msg_kind":"push","sent":10}`,
+		`{"t":10,"seq":10,"kind":"send","node":"n0","peer":"n1","msg_kind":"push","epoch":1,"peer_epoch":1,"lo":1,"hi":2}`,
+		`{"t":10,"seq":11,"kind":"drop","node":"n0","peer":"n1","msg_kind":"push","epoch":1,"peer_epoch":1,"lo":1,"hi":2,"sent":10}`,
 		`{"t":10,"seq":12,"kind":"tick","node":"n1"}`,
-		`{"t":10,"seq":13,"kind":"send","node":"n1","peer":"n0","msg_kind":"push"}`,
-		`{"t":10,"seq":14,"kind":"drop","node":"n1","peer":"n0","msg_kind":"push","sent":13}`,
-		`{"t":11,"seq":15,"kind":"sendresult","node":"n0","peer":"n1","msg_kind":"push","sent":10,"err":"failed to deliver: dropped"}`,
-		`{"t":11,"seq":16,"kind":"sendresult","node":"n1","peer":"n0","msg_kind":"push","sent":13,"err":"failed to deliver: dropped"}`,
+		`{"t":10,"seq":13,"kind":"send","node":"n1","peer":"n0","msg_kind":"push","epoch":1,"peer_epoch":1,"lo":1,"hi":2}`,
+		`{"t":10,"seq":14,"kind":"drop","node":"n1","peer":"n0","msg_kind":"push","epoch":1,"peer_epoch":1,"lo":1,"hi":2,"sent":13}`,
+		`{"t":11,"seq":15,"kind":"sendresult","node":"n0","peer":"n1","msg_kind":"push","epoch":1,"peer_epoch":1,"lo":1,"hi":2,"sent":10,"err":"failed to deliver: dropped"}`,
+		`{"t":11,"seq":16,"kind":"sendresult","node":"n1","peer":"n0","msg_kind":"push","epoch":1,"peer_epoch":1,"lo":1,"hi":2,"sent":13,"err":"failed to deliver: dropped"}`,
 		`{"t":12,"seq":17,"kind":"observe","node":"n0"}`,
 		`{"t":12,"seq":18,"kind":"observe","node":"n1"}`,
 	}
@@ -83,6 +84,27 @@ func TestWriteJSONLGolden(t *testing.T) {
 	}
 	if len(got) != len(want) {
 		t.Fatalf("%d event lines, want %d", len(got), len(want))
+	}
+}
+
+// A lifecycle row goes on the wire with the incarnation it is about: the one
+// that died, or the one that started.
+func TestWriteJSONLCarriesLifecycleRows(t *testing.T) {
+	tr := Trace{Events: []Event{
+		{T: 6, Seq: 0, Kind: EventCrash, Node: "n1", Inc: 1},
+		{T: 9, Seq: 1, Kind: EventRestart, Node: "n1", Inc: 2},
+	}}
+	var buf bytes.Buffer
+	if err := tr.WriteJSONL(&buf, goldenScenario()); err != nil {
+		t.Fatalf("WriteJSONL: %v", err)
+	}
+	got := strings.Split(strings.TrimSuffix(buf.String(), "\n"), "\n")[1:]
+	want := []string{
+		`{"t":6,"seq":0,"kind":"crash","node":"n1","inc":1}`,
+		`{"t":9,"seq":1,"kind":"restart","node":"n1","inc":2}`,
+	}
+	if strings.Join(got, "\n") != strings.Join(want, "\n") {
+		t.Fatalf("lifecycle rows:\n got  %s\n want %s", strings.Join(got, "\n      "), strings.Join(want, "\n      "))
 	}
 }
 
@@ -109,8 +131,9 @@ func TestWriteJSONLCarriesSizeAndKeepsErrorsReadable(t *testing.T) {
 
 // requireLinked checks the send link of every row about a message: Sent names
 // an earlier send row of the same message, seen from the right side (a deliver
-// is the receiver's row, the verdicts and the outcome are the sender's), and
-// every send gets exactly one outcome — dup is two copies, one sendresult.
+// is the receiver's row, the verdicts and the outcome are the sender's) and
+// carrying the same header, and every send gets exactly one outcome — dup is
+// two copies, one sendresult.
 func requireLinked(t *testing.T, events []Event) {
 	t.Helper()
 	outcomes := map[uint64]int{}
@@ -131,6 +154,9 @@ func requireLinked(t *testing.T, events []Event) {
 		if s.Kind != EventSend || s.Node != from || s.Peer != to || s.MsgKind != e.MsgKind || s.Size != e.Size {
 			t.Fatalf("row %d (%s %s→%s %s/%dB) names row %d, which is not its send: %+v", e.Seq, e.Kind, from, to, e.MsgKind, e.Size, e.Sent, s)
 		}
+		if s.Epoch != e.Epoch || s.PeerEpoch != e.PeerEpoch || s.Lo != e.Lo || s.Hi != e.Hi {
+			t.Fatalf("row %d (%s) carries another header than its send row %d:\n row  %+v\n send %+v", e.Seq, e.Kind, e.Sent, e, s)
+		}
 		if e.Kind == EventSendResult {
 			outcomes[e.Sent]++
 		}
@@ -144,11 +170,11 @@ func requireLinked(t *testing.T, events []Event) {
 
 // The link is what lets a reader pair rows without guessing the network's
 // order: jitter reorders, dup doubles, drop and delivery interleave. Checked
-// under the full anomaly mix with sized pings, so a wrong pairing also shows
-// as a size mismatch.
+// under the full anomaly mix with sized header pings, so a wrong pairing also
+// shows as a size or header mismatch.
 func TestTraceLinksEveryVerdictToItsSend(t *testing.T) {
 	for seed := uint64(1); seed <= 5; seed++ {
-		res := Run(mixScenario(seed), &pingSubject{sized: true})
+		res := Run(mixScenario(seed), &pingSubject{sized: true, header: true})
 		if len(ofKind(res.Trace.Events, EventDeliver)) == 0 || len(ofKind(res.Trace.Events, EventDrop)) == 0 {
 			t.Fatalf("seed %d: the mix produced no deliveries or no drops, the link is untested", seed)
 		}
@@ -278,5 +304,31 @@ func TestStringRendersEveryLaneAndKind(t *testing.T) {
 	}
 	if len(strings.Split(strings.TrimSpace(out), "\n")) < len(res.Trace.Events) {
 		t.Fatalf("String() has fewer lines than events:\n%s", out)
+	}
+}
+
+// A push names the run of deltas it carries and an ack how far it confirms;
+// a crash and a restart name their incarnation. Facts only, as above.
+func TestStringShowsHeadersAndLifecycle(t *testing.T) {
+	tr := Trace{Events: []Event{
+		{T: 0, Seq: 0, Kind: EventTick, Node: "n0"},
+		{T: 0, Seq: 1, Kind: EventSend, Node: "n0", Peer: "n1", MsgKind: "push", Size: 12, Epoch: 7, Lo: 2, Hi: 5},
+		{T: 1, Seq: 2, Kind: EventDeliver, Node: "n1", Peer: "n0", MsgKind: "push", Size: 12, Epoch: 7, Lo: 2, Hi: 5, Sent: 1},
+		{T: 1, Seq: 3, Kind: EventSend, Node: "n1", Peer: "n0", MsgKind: "ack", Epoch: 3, PeerEpoch: 7, Hi: 5},
+		{T: 2, Seq: 4, Kind: EventDeliver, Node: "n0", Peer: "n1", MsgKind: "ack", Epoch: 3, PeerEpoch: 7, Hi: 5, Sent: 3},
+		{T: 3, Seq: 5, Kind: EventCrash, Node: "n1", Inc: 1},
+		{T: 4, Seq: 6, Kind: EventRestart, Node: "n1", Inc: 2},
+		{T: 5, Seq: 7, Kind: EventObserve, Node: "n0"},
+		{T: 5, Seq: 8, Kind: EventObserve, Node: "n1"},
+	}}
+	out := tr.String()
+	for _, want := range []string{
+		"send push 2..5(12B) →n1 #1", "deliver push 2..5(12B) ←n0 #1",
+		"send ack ..5 →n0 #3", "deliver ack ..5 ←n1 #3",
+		"crash inc=1", "restart inc=2",
+	} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("String() lacks %q:\n%s", want, out)
+		}
 	}
 }

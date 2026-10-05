@@ -286,46 +286,70 @@ func TestEventualDeliveryNamesTellTheFlavoursApart(t *testing.T) {
 
 // History is the trace distilled for oracles: the node set from the observe
 // rows, accepted ops (an op row with Err was refused by the subject), every
-// deliver row with its send link, and nothing else — the scheduler's
-// vocabulary stays in the trace.
+// send, every deliver with its send link and the receiver's refusal, the
+// nodes down at the end (their last lifecycle row is a crash) and those that
+// ever restarted, and the observation instant — and nothing else: the
+// scheduler's vocabulary stays in the trace.
 func TestTraceHistory(t *testing.T) {
 	tr := Trace{Events: []Event{
 		{T: 0, Seq: 0, Kind: EventTick, Node: "n0"},
-		{T: 0, Seq: 1, Kind: EventSend, Node: "n0", Peer: "n1", MsgKind: "push", Size: 3},
-		{T: 1, Seq: 2, Kind: EventDeliver, Node: "n1", Peer: "n0", MsgKind: "push", Size: 3, Sent: 1},
-		{T: 1, Seq: 3, Kind: EventSendResult, Node: "n0", Peer: "n1", MsgKind: "push", Sent: 1},
+		{T: 0, Seq: 1, Kind: EventSend, Node: "n0", Peer: "n1", MsgKind: "push", Size: 3, Epoch: 1, Hi: 1},
+		{T: 1, Seq: 2, Kind: EventDeliver, Node: "n1", Peer: "n0", MsgKind: "push", Size: 3, Epoch: 1, Hi: 1, Sent: 1},
+		{T: 1, Seq: 3, Kind: EventSendResult, Node: "n0", Peer: "n1", MsgKind: "push", Epoch: 1, Hi: 1, Sent: 1},
 		{T: 2, Seq: 4, Kind: EventOp, Node: "n1", Op: "inc:2"},
 		{T: 2, Seq: 5, Kind: EventOp, Node: "n0", Op: "inc:9", Err: "refused"},
 		{T: 3, Seq: 6, Kind: EventSend, Node: "n1", Peer: "n0", MsgKind: "pull"},
 		{T: 3, Seq: 7, Kind: EventDup, Node: "n1", Peer: "n0", MsgKind: "pull", Sent: 6},
 		{T: 4, Seq: 8, Kind: EventDeliver, Node: "n0", Peer: "n1", MsgKind: "pull", Sent: 6},
-		{T: 4, Seq: 9, Kind: EventDeliver, Node: "n0", Peer: "n1", MsgKind: "pull", Sent: 6},
+		{T: 4, Seq: 9, Kind: EventDeliver, Node: "n0", Peer: "n1", MsgKind: "pull", Sent: 6, Err: "refused"},
 		{T: 4, Seq: 10, Kind: EventSendResult, Node: "n1", Peer: "n0", MsgKind: "pull", Sent: 6, Err: "failed to ack: lost"},
-		{T: 5, Seq: 11, Kind: EventObserve, Node: "n0"},
-		{T: 5, Seq: 12, Kind: EventObserve, Node: "n1"},
+		{T: 5, Seq: 11, Kind: EventSend, Node: "n0", Peer: "n2", MsgKind: "ack", Epoch: 1, PeerEpoch: 2, Hi: 4},
+		{T: 6, Seq: 12, Kind: EventCrash, Node: "n1", Inc: 1},
+		{T: 6, Seq: 13, Kind: EventCrash, Node: "n2", Inc: 1},
+		{T: 7, Seq: 14, Kind: EventRestart, Node: "n2", Inc: 2},
+		{T: 7, Seq: 15, Kind: EventRestart, Node: "n1", Inc: 2},
+		{T: 8, Seq: 16, Kind: EventCrash, Node: "n2", Inc: 2},
+		{T: 9, Seq: 17, Kind: EventObserve, Node: "n0"},
+		{T: 9, Seq: 18, Kind: EventObserve, Node: "n1"},
+		{T: 9, Seq: 19, Kind: EventObserve, Node: "n2"},
 	}}
 	h := tr.History()
 
-	if want := []string{"n0", "n1"}; !reflect.DeepEqual(h.Nodes, want) {
+	if want := []string{"n0", "n1", "n2"}; !reflect.DeepEqual(h.Nodes, want) {
 		t.Fatalf("Nodes = %v, want %v", h.Nodes, want)
 	}
 	if want := []Op{{T: 2, Seq: 4, Node: "n1", Op: "inc:2"}}; !reflect.DeepEqual(h.Ops, want) {
 		t.Fatalf("Ops = %+v, want %+v (the refused op must be dropped)", h.Ops, want)
 	}
+	wantS := []Send{
+		{T: 0, Seq: 1, From: "n0", To: "n1", Kind: "push"},
+		{T: 3, Seq: 6, From: "n1", To: "n0", Kind: "pull"},
+		{T: 5, Seq: 11, From: "n0", To: "n2", Kind: "ack"},
+	}
+	if !reflect.DeepEqual(h.Sends, wantS) {
+		t.Fatalf("Sends = %+v, want %+v", h.Sends, wantS)
+	}
 	wantD := []Delivery{
 		{T: 1, Seq: 2, Sent: 1, From: "n0", To: "n1", Kind: "push"},
 		{T: 4, Seq: 8, Sent: 6, From: "n1", To: "n0", Kind: "pull"},
-		{T: 4, Seq: 9, Sent: 6, From: "n1", To: "n0", Kind: "pull"},
+		{T: 4, Seq: 9, Sent: 6, From: "n1", To: "n0", Kind: "pull", Err: "refused"},
 	}
 	if !reflect.DeepEqual(h.Deliveries, wantD) {
 		t.Fatalf("Deliveries = %+v, want %+v", h.Deliveries, wantD)
 	}
-	if len(h.Crashed) != 0 {
-		t.Fatalf("Crashed = %v, want none (the DES has no crash events)", h.Crashed)
+	// n1 came back after its crash; n2 came back and died again.
+	if want := []string{"n2"}; !reflect.DeepEqual(h.Crashed, want) {
+		t.Fatalf("Crashed = %v, want %v", h.Crashed, want)
+	}
+	if want := []string{"n1", "n2"}; !reflect.DeepEqual(h.Restarted, want) {
+		t.Fatalf("Restarted = %v, want %v (sorted)", h.Restarted, want)
+	}
+	if h.End != 9 {
+		t.Fatalf("End = %d, want 9 (the observe rows)", h.End)
 	}
 
 	empty := Trace{}.History()
-	if len(empty.Nodes)+len(empty.Ops)+len(empty.Deliveries)+len(empty.Crashed) != 0 {
+	if len(empty.Nodes)+len(empty.Ops)+len(empty.Sends)+len(empty.Deliveries)+len(empty.Crashed)+len(empty.Restarted) != 0 || empty.End != 0 {
 		t.Fatalf("an empty trace distils to %+v, want an empty history", empty)
 	}
 }

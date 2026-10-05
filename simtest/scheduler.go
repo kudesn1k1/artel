@@ -262,13 +262,19 @@ func resultAt(at Dur, sender, peer string, msg artel.Message, err error, sent ui
 	return queuedEvent{at: at, kind: EventSendResult, node: sender, peer: peer, msg: msg, err: err, sent: sent}
 }
 
+// sendMsgRow is a trace row carrying a message's kind, size and header.
 func sendMsgRow(kind EventKind, at Dur, node, peer string, msg artel.Message) Event {
-	return Event{T: at, Kind: kind, Node: node, Peer: peer, MsgKind: msg.Kind.String(), Size: len(msg.Payload)}
+	return Event{
+		T: at, Kind: kind, Node: node, Peer: peer, MsgKind: msg.Kind.String(), Size: len(msg.Payload),
+		Epoch: msg.Epoch, PeerEpoch: msg.PeerEpoch, Lo: msg.Lo, Hi: msg.Hi,
+	}
 }
 
 // msgRow is a trace row about one message, seen from node's side.
 func msgRow(kind EventKind, at Dur, node, peer string, msg artel.Message, sent uint64) Event {
-	return Event{T: at, Kind: kind, Node: node, Peer: peer, MsgKind: msg.Kind.String(), Size: len(msg.Payload), Sent: sent}
+	e := sendMsgRow(kind, at, node, peer, msg)
+	e.Sent = sent
+	return e
 }
 
 // toEvent projects a queued event onto its trace row.
