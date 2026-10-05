@@ -80,8 +80,8 @@ func TestORSetRefusesARemoveThatOutranItsAdd(t *testing.T) {
 }
 
 // n0 adds f and pushes it at t=5. The push is lost, but n0 hears success —
-// from a transport that lies, or from a core that reports every outcome as
-// one — and clears it. n0 adds e at t=7; the push at t=10 carries e's dot
+// from a transport that reports as soon as it took the message, or from a
+// core that reports every outcome as one — and clears it. n0 adds e at t=7; the push at t=10 carries e's dot
 // alone, the second of n0's, and n1 has never seen the first: the set
 // refuses it and stays empty. n0 pushed after both ops, so the delivery
 // oracle is silent; Convergence is what shows the gap. A vector-only context
@@ -89,12 +89,14 @@ func TestORSetRefusesARemoveThatOutranItsAdd(t *testing.T) {
 // and only the divergence remains.
 func TestORSetRefusesAcrossAGap(t *testing.T) {
 	ops := []OpEntry{{At: 1, Node: 0, Op: "add:f"}, {At: 7, Node: 0, Op: "add:e"}}
+	early := twoNodes(ops, FaultEntry{At: 5, Until: 6, Kind: FaultDrop, P: 1})
+	early.AsyncDeliveryP = 1
 	cases := []struct {
 		name string
 		s    Scenario
 		wrap func(Subject) Subject
 	}{
-		{"a transport that lies", twoNodes(ops, FaultEntry{At: 5, Until: 6, Kind: FaultAckLie, P: 1}), nil},
+		{"a transport that reports before delivery", early, nil},
 		{"a core that forgets", twoNodes(ops, FaultEntry{At: 5, Until: 6, Kind: FaultDrop, P: 1}), leaky},
 	}
 	for _, c := range cases {

@@ -27,19 +27,108 @@ func testProfile() Profile {
 	}
 }
 
-// Profiles describe the space stress explores, and that space must stay
-// inside the delivery contract — a contract-violating network turns stress
-// findings into noise. Hand-written scenarios may use FaultAckLie directly;
-// a profile listing it is a programmer error.
-func TestGenScenarioRejectsAContractViolatingProfile(t *testing.T) {
-	p := testProfile()
-	p.FaultKinds = append(p.FaultKinds, FaultAckLie)
-	defer func() {
-		if recover() == nil {
-			t.Fatal("GenScenario accepted a profile listing FaultBreakAck")
+// What GenScenario draws is pinned for three seeds of the test profile. Many
+// tests and recorded numbers rely on «seed N is this scenario», so a change
+// to the draws must land here as a deliberate edit of these literals, never
+// silently. Compared field by field, not by the scenario digest: a new field
+// changes the JSON, and so the digest, of every scenario.
+func TestGenScenarioDrawsArePinned(t *testing.T) {
+	want := map[uint64]Scenario{
+		1: {
+			Nodes:    5,
+			Topology: FullMesh(5),
+			Ops: []OpEntry{
+				{At: 4, Node: 3, Op: "inc:8"},
+			},
+			Faults: []FaultEntry{
+				{At: 118, Until: 144, Kind: FaultAckLost, P: 0.2919787513446752},
+				{At: 14, Until: 195, Kind: FaultDup, P: 0.11066363989071115},
+				{At: 48, Until: 169, Kind: FaultAckLost, P: 0.3613717518861488},
+			},
+		},
+		2: {
+			Nodes:    5,
+			Topology: FullMesh(5),
+			Ops: []OpEntry{
+				{At: 54, Node: 1, Op: "inc:2"},
+				{At: 17, Node: 3, Op: "inc:7"},
+				{At: 67, Node: 4, Op: "inc:8"},
+				{At: 151, Node: 0, Op: "inc:3"},
+				{At: 151, Node: 3, Op: "inc:10"},
+				{At: 6, Node: 4, Op: "inc:6"},
+				{At: 48, Node: 2, Op: "inc:8"},
+				{At: 113, Node: 0, Op: "inc:4"},
+				{At: 96, Node: 4, Op: "inc:8"},
+				{At: 166, Node: 3, Op: "inc:3"},
+				{At: 85, Node: 4, Op: "inc:3"},
+				{At: 127, Node: 4, Op: "inc:5"},
+				{At: 117, Node: 4, Op: "inc:9"},
+				{At: 189, Node: 1, Op: "inc:3"},
+				{At: 102, Node: 3, Op: "inc:9"},
+				{At: 21, Node: 3, Op: "inc:4"},
+				{At: 25, Node: 4, Op: "inc:3"},
+			},
+			Faults: []FaultEntry{
+				{At: 182, Until: 188, Kind: FaultPartition, Group: []int{3}},
+				{At: 67, Until: 132, Kind: FaultDelay, MinD: 82, MaxD: 122},
+			},
+		},
+		3: {
+			Nodes:    5,
+			Topology: FullMesh(5),
+			Ops: []OpEntry{
+				{At: 142, Node: 0, Op: "inc:6"},
+				{At: 175, Node: 3, Op: "inc:7"},
+				{At: 163, Node: 4, Op: "inc:8"},
+				{At: 22, Node: 2, Op: "inc:7"},
+				{At: 42, Node: 4, Op: "inc:10"},
+				{At: 110, Node: 0, Op: "inc:9"},
+				{At: 54, Node: 4, Op: "inc:5"},
+				{At: 126, Node: 3, Op: "inc:3"},
+				{At: 43, Node: 4, Op: "inc:2"},
+				{At: 181, Node: 1, Op: "inc:7"},
+				{At: 12, Node: 1, Op: "inc:9"},
+				{At: 18, Node: 1, Op: "inc:9"},
+				{At: 89, Node: 1, Op: "inc:10"},
+				{At: 151, Node: 1, Op: "inc:10"},
+				{At: 76, Node: 3, Op: "inc:10"},
+				{At: 54, Node: 2, Op: "inc:3"},
+				{At: 52, Node: 3, Op: "inc:2"},
+				{At: 128, Node: 4, Op: "inc:2"},
+				{At: 195, Node: 2, Op: "inc:2"},
+			},
+			Faults: []FaultEntry{
+				{At: 125, Until: 146, Kind: FaultDelay, MinD: 192, MaxD: 193},
+				{At: 133, Until: 162, Kind: FaultAckLost, P: 0.174839280721222},
+				{At: 123, Until: 136, Kind: FaultPartition, Group: []int{3, 0}},
+			},
+		},
+	}
+	for seed, w := range want {
+		s := GenScenario(seed, testProfile())
+		if s.Nodes != w.Nodes || !reflect.DeepEqual(s.Topology, w.Topology) ||
+			!reflect.DeepEqual(s.Ops, w.Ops) || !reflect.DeepEqual(s.Faults, w.Faults) {
+			t.Fatalf("seed %d draws\n %+v\nwant\n %+v", seed, s, w)
 		}
-	}()
-	GenScenario(1, p)
+	}
+}
+
+// The report timing belongs to the profile's world and is copied as is: it
+// draws nothing, so a profile that differs only in it generates the same
+// scenarios otherwise.
+func TestGenScenarioCopiesTheReportTiming(t *testing.T) {
+	p, q := testProfile(), testProfile()
+	q.AsyncDeliveryP = 0.7
+	for seed := uint64(1); seed <= 20; seed++ {
+		a, b := GenScenario(seed, p), GenScenario(seed, q)
+		if b.AsyncDeliveryP != 0.7 {
+			t.Fatalf("seed %d: AsyncDeliveryP = %v, want the profile's 0.7", seed, b.AsyncDeliveryP)
+		}
+		b.AsyncDeliveryP = 0
+		if !reflect.DeepEqual(a, b) {
+			t.Fatalf("seed %d: the report timing changed the draws:\n %+v\n %+v", seed, a, b)
+		}
+	}
 }
 
 func TestGenScenarioUsesTheTopologyHook(t *testing.T) {
@@ -166,9 +255,6 @@ func TestGenScenarioStaysWithinTheProfile(t *testing.T) {
 			t.Fatalf("seed %d: %d faults > MaxFaults %d", seed, len(s.Faults), p.MaxFaults)
 		}
 		for i, f := range s.Faults {
-			if f.Kind == FaultAckLie {
-				t.Fatalf("seed %d: generated the contract-violating FaultBreakAck", seed)
-			}
 			if f.At < 0 || f.Until <= f.At || f.Until > s.Horizon {
 				t.Fatalf("seed %d: fault %d window [%d,%d) outside the active phase [0,%d]",
 					seed, i, f.At, f.Until, s.Horizon)

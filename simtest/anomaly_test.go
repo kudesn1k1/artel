@@ -15,11 +15,15 @@ import (
 //   - network verdicts on a send are trace rows written right after the send
 //     row, in the send's shape (Node = sender, Peer = receiver): "drop" = the
 //     message is lost, "dup" = a second copy is queued;
-//   - loss is fast-fail: the sender gets SendResult(err) at t+1;
+//   - every send gets exactly one report. With AsyncDeliveryP it is early:
+//     SendResult(nil) at t+1, queued right after the send's copies, whatever
+//     happens to the message. Otherwise it rides back with the answer: at the
+//     first delivered copy, or SendResult(err) at t+1 on loss (fast-fail);
 //   - delay REPLACES the ideal latency: delivery at t+d, d drawn in [MinD, MaxD];
 //   - dup: two deliver rows, one SendResult(ok);
-//   - AckLost: delivered, yet SendResult(err) at delivery time;
-//   - AckLie: "drop" row, no delivery, SendResult(ok) at t+1 (the lie);
+//   - AckLost: an ack message is lost — one drop row and no copies, even
+//     under dup; any other message is delivered, and a report riding back
+//     with the answer says err;
 //   - partition: Group versus the rest; crossing messages are dropped;
 //   - every random choice comes from the scenario seed: one scenario ⇒ one
 //     trace, another seed ⇒ another trace.
@@ -276,23 +280,197 @@ func TestAckLostDeliversButReportsFailure(t *testing.T) {
 	expectOutcomes(t, sub, 3, 0, 3)
 }
 
-func TestAckLieReportsSuccessWithoutDelivering(t *testing.T) {
-	s := Scenario{Seed: 1, Nodes: 2, Topology: FullMesh(2), Interval: 10, Horizon: 25,
-		Faults: []FaultEntry{{At: 0, Until: 100, Kind: FaultAckLie, P: 1}}}
-	sub := &pingSubject{}
-	res := Run(s, sub)
+// A lost acknowledgement hits whatever carries it. An ack message is lost
+// whole: one drop row and no copies even though the dup window doubles every
+// message, and the sender's report is that of any loss — err when it rides
+// back with the answer, ok when it came early. A push is still delivered, and
+// an early report has nothing to lose.
+func TestAckLostLosesAnAckMessage(t *testing.T) {
+	faults := []FaultEntry{
+		{At: 0, Until: 100, Kind: FaultDup, P: 1},
+		{At: 0, Until: 100, Kind: FaultAckLost, P: 1},
+	}
+	for _, tc := range []struct {
+		name      string
+		p         float64
+		oks, errs int
+		report    string
+	}{
+		{"report with the answer", 0, 0, 3, "<err>"},
+		{"early report", 1, 3, 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := Scenario{Seed: 1, Nodes: 2, Topology: FullMesh(2), Interval: 10, Horizon: 25,
+				AsyncDeliveryP: tc.p, Faults: faults}
+			sub := &pingSubject{kind: artel.KindAck}
+			res := Run(s, sub)
 
-	if delivers := ofKind(res.Trace.Events, EventDeliver); len(delivers) != 0 {
-		t.Fatalf("AckLie must not deliver, got %+v", delivers)
+			expectShape(t, at(res.Trace.Events, 0), []Event{
+				{T: 0, Kind: EventTick, Node: "n0"},
+				{T: 0, Kind: EventSend, Node: "n0", Peer: "n1", MsgKind: "ack"},
+				{T: 0, Kind: EventDrop, Node: "n0", Peer: "n1", MsgKind: "ack"},
+				{T: 0, Kind: EventTick, Node: "n1"},
+				{T: 0, Kind: EventSend, Node: "n1", Peer: "n0", MsgKind: "ack"},
+				{T: 0, Kind: EventDrop, Node: "n1", Peer: "n0", MsgKind: "ack"},
+			})
+			expectShape(t, at(res.Trace.Events, 1), []Event{
+				{T: 1, Kind: EventSendResult, Node: "n0", Peer: "n1", MsgKind: "ack", Err: tc.report},
+				{T: 1, Kind: EventSendResult, Node: "n1", Peer: "n0", MsgKind: "ack", Err: tc.report},
+			})
+			if dups := ofKind(res.Trace.Events, EventDup); len(dups) != 0 {
+				t.Fatalf("a lost ack was duplicated: %+v", dups)
+			}
+			expectOutcomes(t, sub, 0, tc.oks, tc.errs)
+		})
 	}
-	if drops := ofKind(res.Trace.Events, EventDrop); len(drops) != 6 {
-		t.Fatalf("%d drop rows, want 6 (the loss is still visible in the trace)", len(drops))
-	}
-	expectShape(t, at(res.Trace.Events, 1), []Event{
-		{T: 1, Kind: EventSendResult, Node: "n0", Peer: "n1", MsgKind: "push"},
-		{T: 1, Kind: EventSendResult, Node: "n1", Peer: "n0", MsgKind: "push"},
+	t.Run("a push with an early report", func(t *testing.T) {
+		s := Scenario{Seed: 1, Nodes: 2, Topology: FullMesh(2), Interval: 10, Horizon: 25,
+			AsyncDeliveryP: 1, Faults: []FaultEntry{{At: 0, Until: 100, Kind: FaultAckLost, P: 1}}}
+		sub := &pingSubject{}
+		res := Run(s, sub)
+
+		expectShape(t, at(res.Trace.Events, 1), []Event{
+			{T: 1, Kind: EventDeliver, Node: "n1", Peer: "n0", MsgKind: "push"},
+			{T: 1, Kind: EventSendResult, Node: "n0", Peer: "n1", MsgKind: "push"},
+			{T: 1, Kind: EventDeliver, Node: "n0", Peer: "n1", MsgKind: "push"},
+			{T: 1, Kind: EventSendResult, Node: "n1", Peer: "n0", MsgKind: "push"},
+		})
+		expectOutcomes(t, sub, 3, 3, 0)
 	})
-	expectOutcomes(t, sub, 0, 3, 0)
+}
+
+// An early report is the network saying it took the message: nil at t+1,
+// queued right after the send's copies, before anything happens to them — a
+// loss, a delay, a second copy.
+func TestEarlyReportComesAtTPlusOne(t *testing.T) {
+	early := func(faults ...FaultEntry) Scenario {
+		return Scenario{Seed: 1, Nodes: 2, Topology: FullMesh(2), Interval: 10, Horizon: 25,
+			AsyncDeliveryP: 1, Faults: faults}
+	}
+	t.Run("loss", func(t *testing.T) {
+		sub := &pingSubject{}
+		res := Run(early(FaultEntry{At: 10, Until: 20, Kind: FaultDrop, P: 1}), sub)
+		expectShape(t, at(res.Trace.Events, 1), []Event{
+			{T: 1, Kind: EventDeliver, Node: "n1", Peer: "n0", MsgKind: "push"},
+			{T: 1, Kind: EventSendResult, Node: "n0", Peer: "n1", MsgKind: "push"},
+			{T: 1, Kind: EventDeliver, Node: "n0", Peer: "n1", MsgKind: "push"},
+			{T: 1, Kind: EventSendResult, Node: "n1", Peer: "n0", MsgKind: "push"},
+		})
+		expectShape(t, at(res.Trace.Events, 10), []Event{
+			{T: 10, Kind: EventTick, Node: "n0"},
+			{T: 10, Kind: EventSend, Node: "n0", Peer: "n1", MsgKind: "push"},
+			{T: 10, Kind: EventDrop, Node: "n0", Peer: "n1", MsgKind: "push"},
+			{T: 10, Kind: EventTick, Node: "n1"},
+			{T: 10, Kind: EventSend, Node: "n1", Peer: "n0", MsgKind: "push"},
+			{T: 10, Kind: EventDrop, Node: "n1", Peer: "n0", MsgKind: "push"},
+		})
+		expectShape(t, at(res.Trace.Events, 11), []Event{
+			{T: 11, Kind: EventSendResult, Node: "n0", Peer: "n1", MsgKind: "push"},
+			{T: 11, Kind: EventSendResult, Node: "n1", Peer: "n0", MsgKind: "push"},
+		})
+		expectOutcomes(t, sub, 2, 3, 0)
+	})
+	t.Run("delay", func(t *testing.T) {
+		sub := &pingSubject{}
+		res := Run(early(FaultEntry{At: 0, Until: 100, Kind: FaultDelay, MinD: 7, MaxD: 7}), sub)
+		// The third round is delivered at t=27, the instant of the observe rows.
+		for _, tick := range []Dur{0, 10} {
+			expectShape(t, at(res.Trace.Events, tick+1), []Event{
+				{T: tick + 1, Kind: EventSendResult, Node: "n0", Peer: "n1", MsgKind: "push"},
+				{T: tick + 1, Kind: EventSendResult, Node: "n1", Peer: "n0", MsgKind: "push"},
+			})
+			expectShape(t, at(res.Trace.Events, tick+7), []Event{
+				{T: tick + 7, Kind: EventDeliver, Node: "n1", Peer: "n0", MsgKind: "push"},
+				{T: tick + 7, Kind: EventDeliver, Node: "n0", Peer: "n1", MsgKind: "push"},
+			})
+		}
+		expectOutcomes(t, sub, 3, 3, 0)
+	})
+	t.Run("dup", func(t *testing.T) {
+		sub := &pingSubject{}
+		res := Run(early(FaultEntry{At: 0, Until: 100, Kind: FaultDup, P: 1}), sub)
+		expectShape(t, at(res.Trace.Events, 1), []Event{
+			{T: 1, Kind: EventDeliver, Node: "n1", Peer: "n0", MsgKind: "push"},
+			{T: 1, Kind: EventDeliver, Node: "n1", Peer: "n0", MsgKind: "push"},
+			{T: 1, Kind: EventSendResult, Node: "n0", Peer: "n1", MsgKind: "push"},
+			{T: 1, Kind: EventDeliver, Node: "n0", Peer: "n1", MsgKind: "push"},
+			{T: 1, Kind: EventDeliver, Node: "n0", Peer: "n1", MsgKind: "push"},
+			{T: 1, Kind: EventSendResult, Node: "n1", Peer: "n0", MsgKind: "push"},
+		})
+		expectOutcomes(t, sub, 6, 3, 0)
+	})
+}
+
+// A mixture is legal: each send draws its own report timing. With a fixed
+// delay of 5 the two kinds tell apart by when the report comes — 1 after the
+// send when early, 5 after when it rides back with the answer — and over a
+// handful of seeds both must show up, each send with exactly one report.
+func TestMixedReportTimingGivesEverySendOneReport(t *testing.T) {
+	seen := map[Dur]int{}
+	for seed := uint64(1); seed <= 10; seed++ {
+		s := Scenario{Seed: seed, Nodes: 3, Topology: FullMesh(3), Interval: 3, Horizon: 30,
+			AsyncDeliveryP: 0.5, Faults: []FaultEntry{{At: 0, Until: 100, Kind: FaultDelay, MinD: 5, MaxD: 5}}}
+		res := Run(s, &pingSubject{})
+		requireLinked(t, res.Trace.Events)
+		for _, r := range ofKind(res.Trace.Events, EventSendResult) {
+			lag := r.T - res.Trace.Events[r.Sent].T
+			if lag != 1 && lag != 5 {
+				t.Fatalf("seed %d: a report %d after its send, want 1 (early) or 5 (with the answer): %+v", seed, lag, r)
+			}
+			seen[lag]++
+		}
+		RequireDeterministic(t, s, &pingSubject{})
+	}
+	if seen[1] == 0 || seen[5] == 0 {
+		t.Fatalf("over 10 seeds at AsyncDeliveryP 0.5 the report timings were %v, want both kinds", seen)
+	}
+}
+
+// Report timing draws nothing at 0 and 1, so existing seeds keep their
+// traces. The network's decisions on the mix are pinned as they were before
+// report timing existed — losses, second copies, deliveries and the sum of
+// their instants — and both ends must reproduce them; the two traces then
+// differ only in their sendresult rows.
+func TestReportTimingDrawsNothingAtTheEnds(t *testing.T) {
+	type decisions struct{ drops, dups, delivers, deliverTSum int }
+	pinned := map[uint64]decisions{
+		1: {drops: 65, dups: 42, delivers: 385, deliverTSum: 20764},
+		2: {drops: 69, dups: 29, delivers: 368, deliverTSum: 20194},
+		3: {drops: 61, dups: 38, delivers: 385, deliverTSum: 20599},
+		4: {drops: 70, dups: 36, delivers: 374, deliverTSum: 20410},
+		5: {drops: 68, dups: 40, delivers: 380, deliverTSum: 20638},
+	}
+	network := func(p float64, seed uint64) (decisions, []Event) {
+		s := mixScenario(seed)
+		s.AsyncDeliveryP = p
+		var d decisions
+		var rows []Event
+		for _, e := range Run(s, &pingSubject{sized: true}).Trace.Events {
+			switch e.Kind {
+			case EventSendResult:
+				continue
+			case EventDrop:
+				d.drops++
+			case EventDup:
+				d.dups++
+			case EventDeliver:
+				d.delivers++
+				d.deliverTSum += int(e.T)
+			}
+			rows = append(rows, e)
+		}
+		return d, shape(rows)
+	}
+	for seed, want := range pinned {
+		d0, rows0 := network(0, seed)
+		d1, rows1 := network(1, seed)
+		if d0 != want || d1 != want {
+			t.Fatalf("seed %d: the network decided %+v at AsyncDeliveryP 0 and %+v at 1, want %+v as before", seed, d0, d1, want)
+		}
+		if !reflect.DeepEqual(rows0, rows1) {
+			t.Fatalf("seed %d: beyond the sendresult rows, the traces at AsyncDeliveryP 0 and 1 differ", seed)
+		}
+	}
 }
 
 func mixScenario(seed uint64) Scenario {
@@ -301,7 +479,6 @@ func mixScenario(seed uint64) Scenario {
 		Ops: []OpEntry{{At: 4, Node: 2, Op: "noop"}, {At: 31, Node: 0, Op: "noop"}},
 		Faults: []FaultEntry{
 			{At: 0, Until: 20, Kind: FaultDrop, P: 0.3},
-			{At: 5, Until: 15, Kind: FaultAckLie, P: 0.2},
 			{At: 10, Until: 40, Kind: FaultDelay, MinD: 1, MaxD: 8},
 			{At: 20, Until: 50, Kind: FaultDup, P: 0.5},
 			{At: 30, Until: 45, Kind: FaultPartition, Group: []int{0, 1}},

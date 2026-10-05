@@ -171,14 +171,18 @@ func requireLinked(t *testing.T, events []Event) {
 // The link is what lets a reader pair rows without guessing the network's
 // order: jitter reorders, dup doubles, drop and delivery interleave. Checked
 // under the full anomaly mix with sized header pings, so a wrong pairing also
-// shows as a size or header mismatch.
+// shows as a size or header mismatch, and with every report timing.
 func TestTraceLinksEveryVerdictToItsSend(t *testing.T) {
-	for seed := uint64(1); seed <= 5; seed++ {
-		res := Run(mixScenario(seed), &pingSubject{sized: true, header: true})
-		if len(ofKind(res.Trace.Events, EventDeliver)) == 0 || len(ofKind(res.Trace.Events, EventDrop)) == 0 {
-			t.Fatalf("seed %d: the mix produced no deliveries or no drops, the link is untested", seed)
+	for _, p := range []float64{0, 0.5, 1} {
+		for seed := uint64(1); seed <= 5; seed++ {
+			s := mixScenario(seed)
+			s.AsyncDeliveryP = p
+			res := Run(s, &pingSubject{sized: true, header: true})
+			if len(ofKind(res.Trace.Events, EventDeliver)) == 0 || len(ofKind(res.Trace.Events, EventDrop)) == 0 {
+				t.Fatalf("p %v, seed %d: the mix produced no deliveries or no drops, the link is untested", p, seed)
+			}
+			requireLinked(t, res.Trace.Events)
 		}
-		requireLinked(t, res.Trace.Events)
 	}
 }
 

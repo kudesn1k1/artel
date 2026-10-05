@@ -3,6 +3,8 @@ package simtest
 import (
 	"math/rand/v2"
 	"slices"
+
+	"github.com/kudesn1k1/artel"
 )
 
 // FaultKind names one network anomaly. Anomalies compose: a scenario carries
@@ -17,15 +19,11 @@ const (
 	// FaultAckLost delivers the message but reports an error to the sender.
 	// Legal under the delivery contract — every subject must survive it.
 	FaultAckLost FaultKind = "acklost"
-	// FaultAckLie reports success WITHOUT delivering — a transport that
-	// violates the delivery contract. For experiments only: it
-	// must never appear in generated profiles.
-	FaultAckLie FaultKind = "acklie"
 )
 
 func (k FaultKind) IsValid() bool {
 	switch k {
-	case FaultDrop, FaultDelay, FaultDup, FaultPartition, FaultAckLost, FaultAckLie:
+	case FaultDrop, FaultDelay, FaultDup, FaultPartition, FaultAckLost:
 		return true
 	default:
 		return false
@@ -45,10 +43,9 @@ type FaultEntry struct {
 var faultPriority = map[FaultKind]int{
 	FaultPartition: 0,
 	FaultDrop:      1,
-	FaultAckLie:    2,
-	FaultDelay:     3,
-	FaultDup:       4,
-	FaultAckLost:   5,
+	FaultDelay:     2,
+	FaultDup:       3,
+	FaultAckLost:   4,
 }
 
 type delivery struct {
@@ -91,7 +88,7 @@ func newFaultPolicy(seed uint64, faults []FaultEntry) faultPolicy {
 	return f
 }
 
-func (f faultPolicy) fate(from, to string, now Dur) []delivery {
+func (f faultPolicy) fate(from, to string, kind artel.Kind, now Dur) []delivery {
 	faults := f.getActiveFaults(now)
 
 	copies := 1
@@ -111,10 +108,6 @@ func (f faultPolicy) fate(from, to string, now Dur) []delivery {
 			if f.rng.Float64() < fault.P {
 				return []delivery{{delivered: false, acked: false}}
 			}
-		case FaultAckLie:
-			if f.rng.Float64() < fault.P {
-				return []delivery{{delivered: false, acked: true}}
-			}
 		case FaultDelay:
 			faultDelay = fault
 			hasDelay = true
@@ -124,6 +117,9 @@ func (f faultPolicy) fate(from, to string, now Dur) []delivery {
 			}
 		case FaultAckLost:
 			if f.rng.Float64() < fault.P {
+				if kind == artel.KindAck {
+					return []delivery{{delivered: false, acked: false}}
+				}
 				ack = false
 			}
 		}
@@ -142,6 +138,16 @@ func (f faultPolicy) fate(from, to string, now Dur) []delivery {
 	}
 
 	return out
+}
+
+func (f faultPolicy) decision(p float64) bool {
+	if p == 0 {
+		return false
+	}
+	if p == 1 {
+		return true
+	}
+	return f.rng.Float64() < p
 }
 
 func (f faultPolicy) getActiveFaults(now Dur) []activeFault {

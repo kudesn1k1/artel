@@ -146,7 +146,9 @@ func (r *run) send(from string, envs []artel.Envelope) {
 		idx := r.trace.add(sendMsgRow(EventSend, r.now, from, env.To, env.Msg))
 		seq := uint64(idx)
 
-		fates := r.policy.fate(from, env.To, r.now)
+		earlyTransportReturn := r.policy.decision(r.s.AsyncDeliveryP)
+
+		fates := r.policy.fate(from, env.To, env.Msg.Kind, r.now)
 		if len(fates) > 1 {
 			r.trace.add(msgRow(EventDup, r.now, from, env.To, env.Msg, seq))
 		}
@@ -159,17 +161,25 @@ func (r *run) send(from string, envs []artel.Envelope) {
 					peer:    from,
 					msg:     env.Msg,
 					acked:   f.acked,
-					reports: i == 0, // one outcome per send, even when duplicated
+					reports: i == 0 && !earlyTransportReturn, // one outcome per send, even when duplicated
 					sent:    seq,
 				})
 				continue
 			}
 			r.trace.add(msgRow(EventDrop, r.now, from, env.To, env.Msg, seq))
+			if earlyTransportReturn {
+				continue
+			}
+
 			var err error
 			if !f.acked {
 				err = errDropped
 			}
 			r.push(resultAt(r.now+1, from, env.To, env.Msg, err, seq))
+		}
+
+		if earlyTransportReturn {
+			r.push(resultAt(r.now+1, from, env.To, env.Msg, nil, seq))
 		}
 	}
 }
@@ -201,6 +211,11 @@ func validateScenario(s Scenario) {
 	if s.Nodes <= 0 {
 		panic("simtest: scenario nodes must be > 0")
 	}
+
+	if !(s.AsyncDeliveryP >= 0 && s.AsyncDeliveryP <= 1) {
+		panic("simtest: scenario async delivery p must be in range [0, 1]")
+	}
+
 	for _, op := range s.Ops {
 		if op.Node < 0 || op.Node >= s.Nodes {
 			panic("simtest: op node out of range")

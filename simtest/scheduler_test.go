@@ -3,6 +3,7 @@ package simtest
 import (
 	"errors"
 	"fmt"
+	"math"
 	"reflect"
 	"strings"
 	"testing"
@@ -327,6 +328,10 @@ func TestRunRejectsAnInvalidScenario(t *testing.T) {
 		"fault negative MinD":  {Seed: 1, Nodes: 2, Topology: FullMesh(2), Interval: 10, Horizon: 25, Faults: []FaultEntry{{At: 0, Until: 10, Kind: FaultDelay, MinD: -1, MaxD: 3}}},
 		"fault P out of [0,1]": {Seed: 1, Nodes: 2, Topology: FullMesh(2), Interval: 10, Horizon: 25, Faults: []FaultEntry{{At: 0, Until: 10, Kind: FaultDrop, P: 1.5}}},
 		"fault unknown kind":   {Seed: 1, Nodes: 2, Topology: FullMesh(2), Interval: 10, Horizon: 25, Faults: []FaultEntry{{At: 0, Until: 10, Kind: FaultKind("fog")}}},
+		// NaN slips past p < 0 || p > 1; the bounds have to be stated the other way.
+		"async delivery P below 0": {Seed: 1, Nodes: 2, Topology: FullMesh(2), Interval: 10, Horizon: 25, AsyncDeliveryP: -0.1},
+		"async delivery P above 1": {Seed: 1, Nodes: 2, Topology: FullMesh(2), Interval: 10, Horizon: 25, AsyncDeliveryP: 1.1},
+		"async delivery P NaN":     {Seed: 1, Nodes: 2, Topology: FullMesh(2), Interval: 10, Horizon: 25, AsyncDeliveryP: math.NaN()},
 	}
 	for name, s := range cases {
 		t.Run(name, func(t *testing.T) {

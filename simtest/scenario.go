@@ -23,14 +23,15 @@ type OpEntry struct {
 // in hand-written tests, and the unit of minimization for the shrinker —
 // the same object serves replay, calibration and the trace header.
 type Scenario struct {
-	Seed     uint64
-	Nodes    int
-	Topology [][2]int // nil = full mesh; otherwise explicit undirected edges
-	Interval Dur      // gossip tick period; first tick of every node is at t=0
-	Ops      []OpEntry
-	Faults   []FaultEntry
-	Horizon  Dur // end of the active phase (ops and faults live in [0, Horizon])
-	Settle   Dur // healing phase after Horizon: faults off, ticks only
+	Seed           uint64
+	Nodes          int
+	Topology       [][2]int // nil = full mesh; otherwise explicit undirected edges
+	Interval       Dur      // gossip tick period; first tick of every node is at t=0
+	Ops            []OpEntry
+	Faults         []FaultEntry
+	Horizon        Dur     // end of the active phase (ops and faults live in [0, Horizon])
+	Settle         Dur     // healing phase after Horizon: faults off, ticks only
+	AsyncDeliveryP float64 // probability of transport returning as soon as it accepted the message, not waiting for the message to be delivered to the peer
 }
 
 // Profile bounds the space GenScenario draws scenarios from.
@@ -47,29 +48,24 @@ type Profile struct {
 	// nil = full mesh (Scenario.Topology stays nil, the canonical full-mesh form).
 	TopoGen func(r *rand.Rand, nodes int) [][2]int
 	// FaultKinds lists the anomalies the profile may use.
-	// FaultAckLie must never be listed.
-	FaultKinds []FaultKind
-	Interval   Dur
-	Horizon    Dur
-	Settle     Dur
+	FaultKinds     []FaultKind
+	Interval       Dur
+	Horizon        Dur
+	Settle         Dur
+	AsyncDeliveryP float64 // probability of transport returning as soon as it accepted the message, not waiting for the message to be delivered to the peer
 }
 
 // GenScenario draws a scenario from seed within the bounds of p. The same
 // seed and profile always yield the same scenario.
 func GenScenario(seed uint64, p Profile) Scenario {
-	for _, f := range p.FaultKinds {
-		if f == FaultAckLie {
-			panic("simtest: FaultBreakAck must not appear in Profile.FaultKinds")
-		}
-	}
-
 	r := rand.New(rand.NewPCG(seed, 0))
 	sc := Scenario{
-		Seed:     seed,
-		Nodes:    r.IntN(p.NodesMax-p.NodesMin+1) + p.NodesMin,
-		Interval: p.Interval,
-		Horizon:  p.Horizon,
-		Settle:   p.Settle,
+		Seed:           seed,
+		Nodes:          r.IntN(p.NodesMax-p.NodesMin+1) + p.NodesMin,
+		Interval:       p.Interval,
+		Horizon:        p.Horizon,
+		Settle:         p.Settle,
+		AsyncDeliveryP: p.AsyncDeliveryP,
 	}
 
 	if p.TopoGen != nil {
