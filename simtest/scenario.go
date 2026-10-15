@@ -3,6 +3,7 @@ package simtest
 import (
 	"fmt"
 	"math/rand/v2"
+	"slices"
 )
 
 // Dur is a duration or instant in virtual time units. Virtual time has no
@@ -53,11 +54,15 @@ type Profile struct {
 	Horizon        Dur
 	Settle         Dur
 	AsyncDeliveryP float64 // probability of transport returning as soon as it accepted the message, not waiting for the message to be delivered to the peer
+	NodeDeathP     float64 // probability of node dying (not recovering) during a crash
 }
 
 // GenScenario draws a scenario from seed within the bounds of p. The same
 // seed and profile always yield the same scenario.
 func GenScenario(seed uint64, p Profile) Scenario {
+	if !(p.NodeDeathP >= 0 && p.NodeDeathP <= 1) {
+		panic("simtest: profile node death p must be in range [0, 1]")
+	}
 	r := rand.New(rand.NewPCG(seed, 0))
 	sc := Scenario{
 		Seed:           seed,
@@ -87,8 +92,8 @@ func GenScenario(seed uint64, p Profile) Scenario {
 		}
 	}
 
-	sc.Faults = make([]FaultEntry, r.IntN(p.MaxFaults+1))
-	for i := 0; i < len(sc.Faults); i++ {
+	sc.Faults = make([]FaultEntry, 0, r.IntN(p.MaxFaults+1))
+	for i := 0; i < cap(sc.Faults); i++ {
 		kind := p.FaultKinds[r.IntN(len(p.FaultKinds))]
 		at := Dur(r.Int64N(int64(sc.Horizon)))
 		until := at + Dur(r.Int64N(int64(sc.Horizon-at))) + 1
@@ -106,12 +111,52 @@ func GenScenario(seed uint64, p Profile) Scenario {
 			fault.P = r.Float64()
 		case FaultPartition:
 			fault.Group = genRandomGroup(r, sc.Nodes)
+		case FaultCrash:
+			fault.Node = r.IntN(sc.Nodes)
+			if decision(r, p.NodeDeathP) {
+				fault.Until = sc.Horizon + 1
+			}
+			skip := false
+			//TODO: come up with a more efficient way to check overlapping
+			for _, f := range sc.Faults {
+				if crashWindowsMeet(f, fault) {
+					skip = true
+					break
+				}
+			}
+			if skip {
+				continue
+			}
 		}
 
-		sc.Faults[i] = fault
+		sc.Faults = append(sc.Faults, fault)
 	}
 
+	sc.Ops = slices.DeleteFunc(sc.Ops, func(op OpEntry) bool { return !opSurvives(sc, op) })
+
 	return sc
+}
+
+// opSurvives reports whether the generator keeps op: never while its node is
+// down, and on a node alive at the end only after its last restart — an op of
+// an earlier incarnation may legally die with it.
+func opSurvives(sc Scenario, op OpEntry) bool {
+	dies := false
+	lastRestart := Dur(0)
+	for _, f := range sc.Faults {
+		if f.Kind != FaultCrash || f.Node != op.Node {
+			continue
+		}
+		if op.At >= f.At && op.At < f.Until {
+			return false
+		}
+		if f.Until > sc.Horizon {
+			dies = true
+		} else {
+			lastRestart = max(lastRestart, f.Until)
+		}
+	}
+	return dies || op.At >= lastRestart
 }
 
 func genRandomGroup(r *rand.Rand, nodes int) []int {
@@ -183,4 +228,9 @@ func graphIsConnected(nodes int, g [][2]int) bool {
 		components--
 	}
 	return components == 1
+}
+
+func crashWindowsMeet(a, b FaultEntry) bool {
+	return a.Kind == FaultCrash && b.Kind == FaultCrash && a.Node == b.Node &&
+		a.At <= b.Until && b.At <= a.Until
 }

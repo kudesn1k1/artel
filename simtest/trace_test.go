@@ -49,7 +49,9 @@ func TestWriteJSONLGolden(t *testing.T) {
 	if err := json.Unmarshal([]byte(lines[0]), &header); err != nil {
 		t.Fatalf("header is not JSON: %q: %v", lines[0], err)
 	}
-	canonJSON, _ := json.Marshal(s)
+	canon := goldenScenario()
+	canon.Faults[0].Group = []int{}
+	canonJSON, _ := json.Marshal(canon)
 	sum := sha256.Sum256(canonJSON)
 	if header.Format != 2 || header.Seed != 7 || header.Nodes != 2 || header.Scenario != hex.EncodeToString(sum[:]) {
 		t.Fatalf("header %+v, want format=2 seed=7 nodes=2 sha256=%s", header, hex.EncodeToString(sum[:]))
@@ -129,13 +131,40 @@ func TestWriteJSONLCarriesSizeAndKeepsErrorsReadable(t *testing.T) {
 	}
 }
 
+// The digest is taken over a normalised copy: the scenario it is asked about
+// stays exactly as it was, nil partition groups included.
+func TestScenarioDigestLeavesTheScenarioAlone(t *testing.T) {
+	s := Scenario{Seed: 1, Nodes: 2, Topology: FullMesh(2), Interval: 5, Horizon: 10,
+		Faults: []FaultEntry{{At: 0, Until: 5, Kind: FaultDrop, P: 1}}}
+	scenarioDigest(s)
+	if s.Faults[0].Group != nil {
+		t.Fatalf("scenarioDigest changed the scenario's fault entry: %#v", s.Faults[0])
+	}
+}
+
 // requireLinked checks the send link of every row about a message: Sent names
 // an earlier send row of the same message, seen from the right side (a deliver
 // is the receiver's row, the verdicts and the outcome are the sender's) and
 // carrying the same header, and every send gets exactly one outcome — dup is
-// two copies, one sendresult.
+// two copies, one sendresult. The one exception is a send whose sender
+// crashed before the outcome came: the outcome died with that incarnation,
+// and no outcome ever crosses a crash to reach a later one.
 func requireLinked(t *testing.T, events []Event) {
 	t.Helper()
+	crashes := map[string][]uint64{}
+	for _, e := range events {
+		if e.Kind == EventCrash {
+			crashes[e.Node] = append(crashes[e.Node], e.Seq)
+		}
+	}
+	crashedBetween := func(node string, from, to uint64) bool {
+		for _, c := range crashes[node] {
+			if c > from && c < to {
+				return true
+			}
+		}
+		return false
+	}
 	outcomes := map[uint64]int{}
 	for _, e := range events {
 		switch e.Kind {
@@ -158,13 +187,20 @@ func requireLinked(t *testing.T, events []Event) {
 			t.Fatalf("row %d (%s) carries another header than its send row %d:\n row  %+v\n send %+v", e.Seq, e.Kind, e.Sent, e, s)
 		}
 		if e.Kind == EventSendResult {
+			if crashedBetween(e.Node, e.Sent, e.Seq) {
+				t.Fatalf("row %d hands the outcome of send row %d to a later incarnation of %s", e.Seq, e.Sent, e.Node)
+			}
 			outcomes[e.Sent]++
 		}
 	}
 	for _, e := range events {
-		if e.Kind == EventSend && outcomes[e.Seq] != 1 {
-			t.Fatalf("send row %d got %d outcomes, want exactly one", e.Seq, outcomes[e.Seq])
+		if e.Kind != EventSend || outcomes[e.Seq] == 1 {
+			continue
 		}
+		if outcomes[e.Seq] == 0 && crashedBetween(e.Node, e.Seq, uint64(len(events))) {
+			continue
+		}
+		t.Fatalf("send row %d got %d outcomes, want exactly one", e.Seq, outcomes[e.Seq])
 	}
 }
 

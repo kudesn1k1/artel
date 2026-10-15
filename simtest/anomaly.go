@@ -19,11 +19,12 @@ const (
 	// FaultAckLost delivers the message but reports an error to the sender.
 	// Legal under the delivery contract — every subject must survive it.
 	FaultAckLost FaultKind = "acklost"
+	FaultCrash   FaultKind = "crash"
 )
 
 func (k FaultKind) IsValid() bool {
 	switch k {
-	case FaultDrop, FaultDelay, FaultDup, FaultPartition, FaultAckLost:
+	case FaultDrop, FaultDelay, FaultDup, FaultPartition, FaultAckLost, FaultCrash:
 		return true
 	default:
 		return false
@@ -38,6 +39,7 @@ type FaultEntry struct {
 	MinD      Dur     // FaultDelay: delivery delay bounds
 	MaxD      Dur
 	Group     []int // FaultPartition: one side of the split
+	Node      int   // FaultCrash: the crashed node
 }
 
 var faultPriority = map[FaultKind]int{
@@ -71,6 +73,9 @@ func newFaultPolicy(seed uint64, faults []FaultEntry) faultPolicy {
 	}
 
 	for _, fault := range faults {
+		if _, ok := faultPriority[fault.Kind]; !ok {
+			continue
+		}
 		af := activeFault{fault, nil}
 		if fault.Kind == FaultPartition {
 			af.group = make(map[string]struct{})
@@ -140,14 +145,14 @@ func (f faultPolicy) fate(from, to string, kind artel.Kind, now Dur) []delivery 
 	return out
 }
 
-func (f faultPolicy) decision(p float64) bool {
+func decision(rng *rand.Rand, p float64) bool {
 	if p == 0 {
 		return false
 	}
 	if p == 1 {
 		return true
 	}
-	return f.rng.Float64() < p
+	return rng.Float64() < p
 }
 
 func (f faultPolicy) getActiveFaults(now Dur) []activeFault {

@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 )
 
@@ -41,9 +42,9 @@ func (t Trace) WriteJSONL(w io.Writer, s Scenario) error {
 	return bw.Flush()
 }
 
-// scenarioDigest is sha256 over the scenario's JSON with nil slices written
-// as empty: a literal and a generated scenario that mean the same thing
-// digest the same.
+// scenarioDigest is sha256 over the JSON of a copy of the scenario with nil
+// slices written as empty: a literal and a generated scenario that mean the
+// same thing digest the same, and the scenario itself is left alone.
 func scenarioDigest(s Scenario) string {
 	if s.Topology == nil {
 		s.Topology = [][2]int{}
@@ -51,6 +52,7 @@ func scenarioDigest(s Scenario) string {
 	if s.Ops == nil {
 		s.Ops = []OpEntry{}
 	}
+	s.Faults = slices.Clone(s.Faults)
 	if s.Faults == nil {
 		s.Faults = []FaultEntry{}
 	}

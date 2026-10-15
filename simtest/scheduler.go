@@ -20,6 +20,7 @@ type Result struct {
 var (
 	errDropped = errors.New("failed to deliver: dropped")
 	errAckLost = errors.New("failed to ack: lost")
+	errDown    = errors.New("failed to deliver: down")
 )
 
 // drainCap bounds the events applied past Horizon+Settle: a core that keeps
@@ -40,43 +41,74 @@ func Run(s Scenario, sub Subject, oracles ...Oracle) Result {
 // the nodes and the trace being written. Everything that happens goes
 // through the queue — a core is only ever called from step.
 type run struct {
-	s       Scenario
-	end     Dur // Horizon+Settle: no tick is scheduled at or after it
-	ids     []string
-	nodes   map[string]Node
-	policy  faultPolicy
-	q       eventHeap
-	seq     uint64 // insertion counter: the tie-break at equal instants
-	now     Dur
-	trace   Trace
-	oracles []Oracle
+	s          Scenario
+	end        Dur // Horizon+Settle: no tick is scheduled at or after it
+	ids        []string
+	nodes      map[string]Node
+	policy     faultPolicy
+	q          eventHeap
+	seq        uint64 // insertion counter: the tie-break at equal instants
+	now        Dur
+	trace      Trace
+	oracles    []Oracle
+	sub        Subject
+	nodeStates map[string]*nodeRunState
+}
+
+type nodeRunState struct {
+	incarnation int
+	crashed     bool
+	peers       []string
 }
 
 func newRun(s Scenario, sub Subject, oracles ...Oracle) *run {
 	r := &run{
-		s:       s,
-		end:     s.Horizon + s.Settle,
-		ids:     make([]string, s.Nodes),
-		nodes:   make(map[string]Node, s.Nodes),
-		policy:  newFaultPolicy(s.Seed, s.Faults),
-		trace:   Trace{Events: []Event{}},
-		oracles: oracles,
+		s:          s,
+		end:        s.Horizon + s.Settle,
+		ids:        make([]string, s.Nodes),
+		nodes:      make(map[string]Node, s.Nodes),
+		policy:     newFaultPolicy(s.Seed, s.Faults),
+		trace:      Trace{Events: []Event{}},
+		oracles:    oracles,
+		sub:        sub,
+		nodeStates: make(map[string]*nodeRunState, s.Nodes),
 	}
 	g := buildNodeGraph(s)
 	for i := range s.Nodes {
 		id := nodeID(i)
 		r.ids[i] = id
-		r.nodes[id] = sub.NewNode(id, 1, toPeers(g[i]))
+		peers := toPeers(g[i])
+		r.nodeStates[id] = &nodeRunState{
+			incarnation: 1,
+			crashed:     false,
+			peers:       peers,
+		}
+		r.nodes[id] = sub.NewNode(id, r.nodeStates[id].incarnation, slices.Clone(peers))
+	}
+	r.seed(s)
+
+	return r
+}
+
+// crashes, restarts and the first tick of every node at t=0, then the scenario's ops.
+func (r *run) seed(s Scenario) {
+	for _, f := range s.Faults {
+		if f.Kind != FaultCrash {
+			continue
+		}
+		nid := nodeID(f.Node)
+		r.push(queuedEvent{at: f.At, kind: EventCrash, node: nid})
+		if f.Until <= s.Horizon {
+			r.push(queuedEvent{at: f.Until, kind: EventRestart, node: nid})
+		}
 	}
 
-	// Seed: the first tick of every node at t=0, then the scenario's ops.
 	for _, id := range r.ids {
-		r.push(queuedEvent{at: 0, kind: EventTick, node: id})
+		r.push(queuedEvent{at: 0, kind: EventTick, node: id, incarnation: 1})
 	}
 	for _, op := range s.Ops {
 		r.push(queuedEvent{at: op.At, kind: EventOp, node: r.ids[op.Node], op: op.Op})
 	}
-	return r
 }
 
 // push schedules an event, stamping it with the next insertion number.
@@ -104,14 +136,38 @@ func (r *run) loop() {
 // step applies one event: records its row, calls into the node and
 // schedules the consequences.
 func (r *run) step(e queuedEvent) {
-	row := r.trace.add(toEvent(e))
 	node := r.nodes[e.node]
+	nodeState := r.nodeStates[e.node]
+
+	if (e.kind == EventTick || e.kind == EventSendResult) && nodeState.incarnation != e.incarnation {
+		return
+	}
+
+	if nodeState.crashed && e.kind != EventRestart {
+		switch e.kind {
+		case EventDeliver:
+			row := msgRow(EventDrop, r.now, e.peer, e.node, e.msg, e.sent)
+			row.Err = "down"
+			r.trace.add(row)
+
+			if e.reports {
+				r.push(resultAt(r.now, e.peer, e.node, e.msg, errDown, e.sent, e.incarnation))
+			}
+		case EventOp:
+			row := toEvent(e)
+			row.Err = "node down"
+			r.trace.add(row)
+		}
+		return
+	}
+
+	row := r.trace.add(toEvent(e))
 
 	switch e.kind {
 	case EventTick:
 		r.send(e.node, node.Core().Tick())
 		if r.now+r.s.Interval < r.end {
-			r.push(queuedEvent{at: r.now + r.s.Interval, kind: EventTick, node: e.node})
+			r.push(queuedEvent{at: r.now + r.s.Interval, kind: EventTick, node: e.node, incarnation: e.incarnation})
 		}
 	case EventDeliver:
 		envs, deliverErr := node.Core().Deliver(e.msg)
@@ -127,13 +183,24 @@ func (r *run) step(e queuedEvent) {
 			if err == nil && !e.acked {
 				err = errAckLost
 			}
-			r.push(resultAt(r.now, e.peer, e.node, e.msg, err, e.sent))
+			r.push(resultAt(r.now, e.peer, e.node, e.msg, err, e.sent, e.incarnation))
 		}
 	case EventSendResult:
 		node.Core().SendResult(e.peer, e.msg.Kind, e.err)
 	case EventOp:
 		if err := node.Apply(e.op); err != nil {
 			r.trace.Events[row].Err = err.Error()
+		}
+	case EventCrash:
+		nodeState.crashed = true
+		r.trace.Events[row].Inc = nodeState.incarnation
+	case EventRestart:
+		nodeState.incarnation++
+		nodeState.crashed = false
+		r.nodes[e.node] = r.sub.NewNode(e.node, nodeState.incarnation, slices.Clone(nodeState.peers))
+		r.trace.Events[row].Inc = nodeState.incarnation
+		if r.now < r.end {
+			r.push(queuedEvent{at: r.now, kind: EventTick, node: e.node, incarnation: nodeState.incarnation})
 		}
 	}
 }
@@ -142,11 +209,12 @@ func (r *run) step(e queuedEvent) {
 // policy: a delivered copy becomes a deliver event; a lost one leaves a drop
 // row and a fast-fail result at now+1.
 func (r *run) send(from string, envs []artel.Envelope) {
+	inc := r.nodeStates[from].incarnation
 	for _, env := range envs {
 		idx := r.trace.add(sendMsgRow(EventSend, r.now, from, env.To, env.Msg))
 		seq := uint64(idx)
 
-		earlyTransportReturn := r.policy.decision(r.s.AsyncDeliveryP)
+		earlyTransportReturn := decision(r.policy.rng, r.s.AsyncDeliveryP)
 
 		fates := r.policy.fate(from, env.To, env.Msg.Kind, r.now)
 		if len(fates) > 1 {
@@ -155,14 +223,15 @@ func (r *run) send(from string, envs []artel.Envelope) {
 		for i, f := range fates {
 			if f.delivered {
 				r.push(queuedEvent{
-					at:      r.now + max(1, f.delay),
-					kind:    EventDeliver,
-					node:    env.To,
-					peer:    from,
-					msg:     env.Msg,
-					acked:   f.acked,
-					reports: i == 0 && !earlyTransportReturn, // one outcome per send, even when duplicated
-					sent:    seq,
+					at:          r.now + max(1, f.delay),
+					kind:        EventDeliver,
+					node:        env.To,
+					peer:        from,
+					msg:         env.Msg,
+					acked:       f.acked,
+					reports:     i == 0 && !earlyTransportReturn, // one outcome per send, even when duplicated
+					sent:        seq,
+					incarnation: inc,
 				})
 				continue
 			}
@@ -175,11 +244,11 @@ func (r *run) send(from string, envs []artel.Envelope) {
 			if !f.acked {
 				err = errDropped
 			}
-			r.push(resultAt(r.now+1, from, env.To, env.Msg, err, seq))
+			r.push(resultAt(r.now+1, from, env.To, env.Msg, err, seq, inc))
 		}
 
 		if earlyTransportReturn {
-			r.push(resultAt(r.now+1, from, env.To, env.Msg, nil, seq))
+			r.push(resultAt(r.now+1, from, env.To, env.Msg, nil, seq, inc))
 		}
 	}
 }
@@ -243,6 +312,19 @@ func validateScenario(s Scenario) {
 		if !f.Kind.IsValid() {
 			panic("simtest: invalid fault kind")
 		}
+		if f.Kind == FaultCrash && (f.Node < 0 || f.Node >= s.Nodes) {
+			panic("simtest: invalid fault node")
+		}
+		if f.Kind == FaultCrash && (f.At < 0 || f.At >= f.Until || f.At >= s.Horizon) {
+			panic("simtest: crash window out of range")
+		}
+	}
+	for i, a := range s.Faults {
+		for _, b := range s.Faults[i+1:] {
+			if crashWindowsMeet(a, b) {
+				panic("simtest: crash windows of one node meet")
+			}
+		}
 	}
 }
 
@@ -270,11 +352,13 @@ type queuedEvent struct {
 
 	// op
 	op string
+
+	incarnation int
 }
 
 // resultAt is the sender learning the outcome of one send.
-func resultAt(at Dur, sender, peer string, msg artel.Message, err error, sent uint64) queuedEvent {
-	return queuedEvent{at: at, kind: EventSendResult, node: sender, peer: peer, msg: msg, err: err, sent: sent}
+func resultAt(at Dur, sender, peer string, msg artel.Message, err error, sent uint64, inc int) queuedEvent {
+	return queuedEvent{at: at, kind: EventSendResult, node: sender, peer: peer, msg: msg, err: err, sent: sent, incarnation: inc}
 }
 
 // sendMsgRow is a trace row carrying a message's kind, size and header.
@@ -302,6 +386,8 @@ func toEvent(q queuedEvent) Event {
 		e = msgRow(q.kind, q.at, q.node, q.peer, q.msg, q.sent)
 	case EventOp:
 		e = Event{T: q.at, Kind: q.kind, Node: q.node, Op: q.op}
+	case EventCrash, EventRestart:
+		e = Event{T: q.at, Kind: q.kind, Node: q.node, Inc: q.incarnation}
 	default:
 		e = Event{T: q.at, Kind: q.kind, Node: q.node}
 	}

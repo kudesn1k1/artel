@@ -1,6 +1,7 @@
 package simtest
 
 import (
+	"fmt"
 	"math/rand/v2"
 	"reflect"
 	"slices"
@@ -319,6 +320,99 @@ func TestShrinkLeavesAMinimalScenarioAlone(t *testing.T) {
 	}
 	if !reflect.DeepEqual(res, Run(s, sub, Convergence())) {
 		t.Fatal("the returned Result is not the result of running the scenario")
+	}
+}
+
+// deadAtEnd fails every run in which some node is dead at the end, whatever
+// the subject did: the failure hangs on a crash window alone.
+type deadAtEnd struct{}
+
+func (deadAtEnd) Name() string { return "dead_at_end" }
+
+func (deadAtEnd) Check(h History, _ []Observation) []Violation {
+	if len(h.Crashed) == 0 {
+		return nil
+	}
+	return []Violation{{Oracle: "dead_at_end", Detail: fmt.Sprint(h.Crashed)}}
+}
+
+// A failure that needs a node dead at the end survives every cut that keeps
+// one death window, so a minimal result is one node, that window and the
+// horizon just past the window's start. Lowering the horizon must keep the
+// window a death, Until past the new horizon: a window turned into a restart
+// loses the failure, and the horizon could not come down at all.
+func TestShrinkKeepsADeathADeath(t *testing.T) {
+	s := Scenario{
+		Seed: 2, Nodes: 3, Topology: FullMesh(3), Interval: 5, Horizon: 100, Settle: 20,
+		Ops: []OpEntry{{At: 20, Node: 2, Op: "noop"}, {At: 50, Node: 0, Op: "noop"}},
+		Faults: []FaultEntry{
+			{At: 5, Until: 10, Kind: FaultCrash, Node: 1},
+			{At: 30, Until: 101, Kind: FaultCrash, Node: 2},
+			{At: 0, Until: 50, Kind: FaultDrop, P: 0.5},
+		},
+	}
+	sub := &pingSubject{}
+
+	shrunk, res := Shrink(s, sub, deadAtEnd{})
+
+	want := []FaultEntry{{At: 30, Until: 32, Kind: FaultCrash, Node: 0}}
+	if shrunk.Nodes != 1 || len(shrunk.Ops) != 0 || shrunk.Horizon != 31 || !reflect.DeepEqual(shrunk.Faults, want) {
+		t.Fatalf("shrunk to %d nodes, ops %#v, horizon %d, faults %#v; want 1 node, no ops, horizon 31, faults %+v",
+			shrunk.Nodes, shrunk.Ops, shrunk.Horizon, shrunk.Faults, want)
+	}
+	if !reflect.DeepEqual(oracleNames(res.Violations), []string{"dead_at_end"}) {
+		t.Fatalf("shrunk scenario fails %v, want [dead_at_end]", oracleNames(res.Violations))
+	}
+	requireRunnable(t, shrunk, sub, deadAtEnd{})
+}
+
+// Cutting a node takes its crash windows with it and renumbers the windows of
+// the nodes above it, so every window still names the node it was meant for.
+func TestDropNodeRenumbersCrashWindows(t *testing.T) {
+	s := Scenario{Seed: 1, Nodes: 3, Topology: FullMesh(3), Interval: 5, Horizon: 50,
+		Faults: []FaultEntry{
+			{At: 5, Until: 10, Kind: FaultCrash, Node: 0},
+			{At: 6, Until: 12, Kind: FaultCrash, Node: 1},
+			{At: 7, Until: 51, Kind: FaultCrash, Node: 2},
+			{At: 0, Until: 20, Kind: FaultDrop, P: 0.5},
+		}}
+	got := dropNode(s, 1)
+	want := []FaultEntry{
+		{At: 5, Until: 10, Kind: FaultCrash, Node: 0},
+		{At: 7, Until: 51, Kind: FaultCrash, Node: 1},
+		{At: 0, Until: 20, Kind: FaultDrop, P: 0.5},
+	}
+	if !reflect.DeepEqual(got.Faults, want) {
+		t.Fatalf("faults after cutting n1:\n got  %+v\n want %+v", got.Faults, want)
+	}
+	if s.Faults[2].Node != 2 {
+		t.Fatal("dropNode renumbered the windows of its input")
+	}
+	validateScenario(got)
+}
+
+// Lowering the horizon never turns one kind of crash window into the other:
+// a restart is clamped to the new horizon and still restarts, a death gets
+// Until just past the new horizon and still never comes back, and a window
+// starting at or after the new horizon goes.
+func TestWithHorizonKeepsTheWindowShape(t *testing.T) {
+	s := Scenario{Seed: 1, Nodes: 2, Topology: FullMesh(2), Interval: 5, Horizon: 100,
+		Faults: []FaultEntry{
+			{At: 10, Until: 30, Kind: FaultCrash, Node: 0},
+			{At: 40, Until: 101, Kind: FaultCrash, Node: 1},
+		}}
+	cases := map[Dur][]FaultEntry{
+		50: {{At: 10, Until: 30, Kind: FaultCrash, Node: 0}, {At: 40, Until: 51, Kind: FaultCrash, Node: 1}},
+		41: {{At: 10, Until: 30, Kind: FaultCrash, Node: 0}, {At: 40, Until: 42, Kind: FaultCrash, Node: 1}},
+		20: {{At: 10, Until: 20, Kind: FaultCrash, Node: 0}},
+		10: {},
+	}
+	for h, want := range cases {
+		got := withHorizon(s, h)
+		if !reflect.DeepEqual(got.Faults, want) {
+			t.Fatalf("horizon %d:\n got  %+v\n want %+v", h, got.Faults, want)
+		}
+		validateScenario(got)
 	}
 }
 

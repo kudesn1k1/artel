@@ -112,7 +112,8 @@ func dropOp(s Scenario, i int) Scenario {
 	return s
 }
 
-// dropNode also renumbers the nodes above j.
+// dropNode also renumbers the nodes above j; the crash windows of j go with
+// it.
 func dropNode(s Scenario, j int) Scenario {
 	s.Nodes--
 
@@ -143,8 +144,16 @@ func dropNode(s Scenario, j int) Scenario {
 	}
 	s.Topology = topo
 
-	faults := make([]FaultEntry, len(s.Faults))
-	for k, f := range s.Faults {
+	faults := make([]FaultEntry, 0, len(s.Faults))
+	for _, f := range s.Faults {
+		if f.Kind == FaultCrash {
+			if f.Node == j {
+				continue
+			}
+			if f.Node > j {
+				f.Node--
+			}
+		}
 		if f.Group != nil {
 			g := make([]int, 0, len(f.Group))
 			for _, n := range f.Group {
@@ -158,22 +167,28 @@ func dropNode(s Scenario, j int) Scenario {
 			}
 			f.Group = g
 		}
-		faults[k] = f
+		faults = append(faults, f)
 	}
 	s.Faults = faults
 	return s
 }
 
 // withHorizon keeps fault windows inside the active phase: a lower horizon
-// must never leak a fault into settle.
+// must never leak a fault into settle. A crash window keeps its shape: a
+// restart is clamped to the new horizon, a death stays past it.
 func withHorizon(s Scenario, h Dur) Scenario {
+	old := s.Horizon
 	s.Horizon = h
 	faults := make([]FaultEntry, 0, len(s.Faults))
 	for _, f := range s.Faults {
 		if f.At >= h {
 			continue
 		}
-		f.Until = min(f.Until, h)
+		if f.Kind == FaultCrash && f.Until > old {
+			f.Until = h + 1
+		} else {
+			f.Until = min(f.Until, h)
+		}
 		faults = append(faults, f)
 	}
 	s.Faults = faults

@@ -57,7 +57,10 @@ type Event struct {
 	Inc int `json:"inc,omitempty"`
 	// Sent links a row about a message (deliver, drop, dup, sendresult) to the
 	// send row it is about: that send's Seq. A send is never row 0 — every
-	// trace opens with a tick — so zero means "not about a message".
+	// trace opens with a tick or a crash — so zero means "not about a
+	// message". Every send has exactly one sendresult, except one whose
+	// sender crashed before the outcome came: that outcome is gone, it never
+	// reaches a later incarnation.
 	Sent uint64 `json:"sent,omitempty"`
 	Op   string `json:"op,omitempty"`
 	Err  string `json:"err,omitempty"`

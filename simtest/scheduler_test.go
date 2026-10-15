@@ -332,6 +332,27 @@ func TestRunRejectsAnInvalidScenario(t *testing.T) {
 		"async delivery P below 0": {Seed: 1, Nodes: 2, Topology: FullMesh(2), Interval: 10, Horizon: 25, AsyncDeliveryP: -0.1},
 		"async delivery P above 1": {Seed: 1, Nodes: 2, Topology: FullMesh(2), Interval: 10, Horizon: 25, AsyncDeliveryP: 1.1},
 		"async delivery P NaN":     {Seed: 1, Nodes: 2, Topology: FullMesh(2), Interval: 10, Horizon: 25, AsyncDeliveryP: math.NaN()},
+		// A crash window names a node, starts inside the active phase and ends
+		// after it starts. One node's windows keep apart: otherwise the node
+		// would go down while already down, or live for no instant at all.
+		"crash node negative":   crashScenario(FaultEntry{At: 5, Until: 10, Kind: FaultCrash, Node: -1}),
+		"crash node == Nodes":   crashScenario(FaultEntry{At: 5, Until: 10, Kind: FaultCrash, Node: 2}),
+		"crash empty window":    crashScenario(FaultEntry{At: 10, Until: 10, Kind: FaultCrash, Node: 1}),
+		"crash reversed window": crashScenario(FaultEntry{At: 10, Until: 5, Kind: FaultCrash, Node: 1}),
+		"crash at the horizon":  crashScenario(FaultEntry{At: 25, Until: 30, Kind: FaultCrash, Node: 1}),
+		"crash before zero":     crashScenario(FaultEntry{At: -1, Until: 5, Kind: FaultCrash, Node: 1}),
+		"crash windows overlap": crashScenario(
+			FaultEntry{At: 5, Until: 15, Kind: FaultCrash, Node: 1},
+			FaultEntry{At: 10, Until: 20, Kind: FaultCrash, Node: 1}),
+		"crash windows touch": crashScenario(
+			FaultEntry{At: 5, Until: 10, Kind: FaultCrash, Node: 1},
+			FaultEntry{At: 10, Until: 20, Kind: FaultCrash, Node: 1}),
+		"crash windows touch, the later listed first": crashScenario(
+			FaultEntry{At: 10, Until: 20, Kind: FaultCrash, Node: 1},
+			FaultEntry{At: 5, Until: 10, Kind: FaultCrash, Node: 1}),
+		"crash window after a death": crashScenario(
+			FaultEntry{At: 5, Until: 26, Kind: FaultCrash, Node: 1},
+			FaultEntry{At: 10, Until: 15, Kind: FaultCrash, Node: 1}),
 	}
 	for name, s := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -341,6 +362,38 @@ func TestRunRejectsAnInvalidScenario(t *testing.T) {
 				msg, _ := recover().(string)
 				if !strings.HasPrefix(msg, "simtest:") {
 					t.Fatalf("Run did not reject a scenario with %s by validation: %v", name, msg)
+				}
+			}()
+			Run(s, &pingSubject{})
+		})
+	}
+}
+
+func crashScenario(faults ...FaultEntry) Scenario {
+	return Scenario{Seed: 1, Nodes: 2, Topology: FullMesh(2), Interval: 10, Horizon: 25, Settle: 10, Faults: faults}
+}
+
+// The crash checks are the only fault checks tied to the horizon: other
+// windows may still reach past it. Windows that are merely close are fine —
+// one node's an instant apart, two nodes' touching — and so is a restart
+// exactly at the horizon or a death window reaching far beyond it.
+func TestRunAcceptsCrashWindowsThatKeepApart(t *testing.T) {
+	cases := map[string]Scenario{
+		"one node, an instant apart": crashScenario(
+			FaultEntry{At: 5, Until: 10, Kind: FaultCrash, Node: 1},
+			FaultEntry{At: 11, Until: 20, Kind: FaultCrash, Node: 1}),
+		"two nodes, touching": crashScenario(
+			FaultEntry{At: 5, Until: 10, Kind: FaultCrash, Node: 0},
+			FaultEntry{At: 10, Until: 20, Kind: FaultCrash, Node: 1}),
+		"a restart at the horizon":       crashScenario(FaultEntry{At: 5, Until: 25, Kind: FaultCrash, Node: 1}),
+		"a death far past the horizon":   crashScenario(FaultEntry{At: 5, Until: 1000, Kind: FaultCrash, Node: 1}),
+		"a drop window past the horizon": crashScenario(FaultEntry{At: 20, Until: 500, Kind: FaultDrop, P: 1}),
+	}
+	for name, s := range cases {
+		t.Run(name, func(t *testing.T) {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("Run rejected a scenario with %s: %v", name, r)
 				}
 			}()
 			Run(s, &pingSubject{})

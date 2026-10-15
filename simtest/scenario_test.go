@@ -1,9 +1,14 @@
 package simtest
 
 import (
+	"cmp"
+	"crypto/sha256"
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"reflect"
+	"slices"
+	"strings"
 	"testing"
 )
 
@@ -110,6 +115,150 @@ func TestGenScenarioDrawsArePinned(t *testing.T) {
 			!reflect.DeepEqual(s.Ops, w.Ops) || !reflect.DeepEqual(s.Faults, w.Faults) {
 			t.Fatalf("seed %d draws\n %+v\nwant\n %+v", seed, s, w)
 		}
+	}
+}
+
+// The pinned seeds above show what the draws look like; this guards them
+// wholesale. Three hundred seeds of the test profile and of a sparse one,
+// where most scenarios have no ops or no faults, are pinned by a fingerprint
+// of everything drawn. Only drawn fields enter it, so a new scenario field
+// does not move it; a deliberate change to the draws updates it here.
+func TestGenScenarioWithoutCrashesKeepsItsDraws(t *testing.T) {
+	sparse := testProfile()
+	sparse.NodesMax, sparse.MaxOps, sparse.MaxFaults = 3, 1, 1
+	const want = "ac56f1436d2cfdc8bd37dc0672dc5a460d3eb4fc41d272329174235359fe466b"
+	if got := drawsFingerprint(300, testProfile(), sparse); got != want {
+		t.Fatalf("the draws of crash-free profiles changed: fingerprint %s, want %s", got, want)
+	}
+}
+
+func drawsFingerprint(seeds uint64, ps ...Profile) string {
+	h := sha256.New()
+	for _, p := range ps {
+		for seed := range seeds {
+			s := GenScenario(seed, p)
+			fmt.Fprintf(h, "%d %d %v %v", seed, s.Nodes, s.Topology, s.Ops)
+			for _, f := range s.Faults {
+				fmt.Fprintf(h, " {%d %d %s %v %d %d %v}", f.At, f.Until, f.Kind, f.P, f.MinD, f.MaxD, f.Group)
+			}
+			fmt.Fprintln(h)
+		}
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
+// With crash windows in the profile, every window is well formed and keeps
+// apart from its node's other windows, and ops are placed by how their node
+// ends the run. A node alive at the end has ops only after its last window:
+// an op of an earlier incarnation can legally die with it, yet the oracles
+// count it as a live node's. A node dead at the end may have ops whenever it
+// was up: the oracles already treat its updates as possibly lost. Nobody has
+// ops while down.
+func TestGenScenarioPlacesOpsByHowANodeEnds(t *testing.T) {
+	p := testProfile()
+	p.FaultKinds = []FaultKind{FaultCrash, FaultCrash, FaultCrash, FaultDrop}
+	p.MaxFaults = 8
+	p.NodeDeathP = 0.25
+	var restarts, deaths, beforeDeath, afterRestart, twice int
+	for seed := range uint64(300) {
+		s := GenScenario(seed, p)
+		func() {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Fatalf("seed %d: the generated scenario is invalid: %v\n%+v", seed, r, s)
+				}
+			}()
+			validateScenario(s)
+		}()
+
+		windows := map[int][]FaultEntry{}
+		for _, f := range s.Faults {
+			if f.Kind != FaultCrash {
+				continue
+			}
+			if f.Node < 0 || f.Node >= s.Nodes || f.At < 0 || f.At >= s.Horizon || f.Until <= f.At ||
+				(f.Until > s.Horizon && f.Until != s.Horizon+1) {
+				t.Fatalf("seed %d: malformed crash window %+v over %d nodes, horizon %d", seed, f, s.Nodes, s.Horizon)
+			}
+			if f.Until > s.Horizon {
+				deaths++
+			} else {
+				restarts++
+			}
+			windows[f.Node] = append(windows[f.Node], f)
+		}
+		for n, ws := range windows {
+			slices.SortFunc(ws, func(a, b FaultEntry) int { return cmp.Compare(a.At, b.At) })
+			for i := 1; i < len(ws); i++ {
+				if ws[i].At <= ws[i-1].Until {
+					t.Fatalf("seed %d: the windows of n%d meet: %+v", seed, n, ws)
+				}
+			}
+			if len(ws) > 1 {
+				twice++
+			}
+		}
+
+		for _, op := range s.Ops {
+			ws := windows[op.Node]
+			for _, w := range ws {
+				if op.At >= w.At && op.At < w.Until {
+					t.Fatalf("seed %d: op %+v falls while its node is down %+v", seed, op, w)
+				}
+			}
+			if len(ws) == 0 {
+				continue
+			}
+			if last := ws[len(ws)-1]; last.Until > s.Horizon {
+				beforeDeath++
+			} else if op.At < last.Until {
+				t.Fatalf("seed %d: op %+v of a node alive at the end comes before its last restart at %d", seed, op, last.Until)
+			} else {
+				afterRestart++
+			}
+		}
+	}
+	for what, n := range map[string]int{
+		"restart windows": restarts, "death windows": deaths, "ops before a death": beforeDeath,
+		"ops after a restart": afterRestart, "nodes with two windows": twice,
+	} {
+		if n == 0 {
+			t.Errorf("300 seeds drew no %s", what)
+		}
+	}
+}
+
+// The share of crashes the node never comes back from is the profile's: at
+// zero every crash window heals, at one every crash window is a death, and a
+// value outside [0, 1] is refused.
+func TestGenScenarioDrawsDeathsByTheProfile(t *testing.T) {
+	p := testProfile()
+	p.FaultKinds = []FaultKind{FaultCrash}
+	for _, death := range []float64{0, 1} {
+		p.NodeDeathP = death
+		windows := 0
+		for seed := range uint64(100) {
+			for _, f := range GenScenario(seed, p).Faults {
+				windows++
+				if dies := f.Until > p.Horizon; dies != (death == 1) {
+					t.Fatalf("NodeDeathP %v, seed %d: window %+v dies=%v", death, seed, f, dies)
+				}
+			}
+		}
+		if windows == 0 {
+			t.Fatalf("NodeDeathP %v: 100 seeds drew no crash window", death)
+		}
+	}
+	for _, bad := range []float64{-0.1, 1.1, math.NaN()} {
+		func() {
+			defer func() {
+				if msg, _ := recover().(string); !strings.HasPrefix(msg, "simtest:") {
+					t.Fatalf("GenScenario accepted NodeDeathP %v", bad)
+				}
+			}()
+			p.NodeDeathP = bad
+			GenScenario(1, p)
+		}()
 	}
 }
 
