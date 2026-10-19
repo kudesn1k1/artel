@@ -191,8 +191,6 @@ func (n *counterNode) Observe() Observation {
 	return Observation{Node: n.id, State: state, Value: n.rep.value()}
 }
 
-func replicaID(id string, incarnation int) string { return fmt.Sprintf("%s#%d", id, incarnation) }
-
 type gCounterSubject struct{}
 
 var _ Subject = gCounterSubject{}

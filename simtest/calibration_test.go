@@ -15,7 +15,7 @@ import (
 // fixed.
 
 func refOracles() []Oracle {
-	return []Oracle{Convergence(), CounterSum(), EventualDelivery(OriginAlive, Direct)}
+	return []Oracle{Convergence(), CounterSum(), EventualDelivery(Direct)}
 }
 
 // refProfile bounds scenarios so that a correct core can finish. GenScenario
@@ -181,8 +181,39 @@ func TestGateLeakyCore(t *testing.T) {
 		FaultEntry{At: 5, Until: 6, Kind: FaultDrop, P: 1},
 	)
 	res := gate(t, s, gCounterSubject{}, leaky(gCounterSubject{}),
-		Convergence().Name(), CounterSum().Name(), EventualDelivery(OriginAlive, Direct).Name())
+		Convergence().Name(), CounterSum().Name(), EventualDelivery(Direct).Name())
 	expectValues(t, res, "1", "0")
+}
+
+// The reference core takes the transport's report for the confirmation. The
+// same scenario as the leaky gate, with no mutant: when the report rides back
+// with the receiver's answer — HTTP — the lost push comes back as an error,
+// is retried and lands; when the network reports as soon as it took the
+// message — a queue — the lost push is reported ok, the core forgets it, and
+// n1 never learns the op. A correct core cannot read delivery off the
+// transport's report, so the confirmation has to be a protocol message.
+func TestEarlyReportsDefeatTheReferenceCore(t *testing.T) {
+	s := twoNodes(
+		[]OpEntry{{At: 1, Node: 0, Op: "inc:1"}},
+		FaultEntry{At: 5, Until: 6, Kind: FaultDrop, P: 1},
+	)
+	t.Run("report with the answer", func(t *testing.T) {
+		res := Run(s, gCounterSubject{}, refOracles()...)
+		if len(res.Violations) != 0 {
+			t.Fatalf("the reference fails with reports riding the answer: %+v\n%s", res.Violations, res.Trace)
+		}
+		expectValues(t, res, "1", "1")
+	})
+	t.Run("early report", func(t *testing.T) {
+		early := s
+		early.AsyncDeliveryP = 1
+		res := Run(early, gCounterSubject{}, refOracles()...)
+		want := []string{Convergence().Name(), CounterSum().Name(), EventualDelivery(Direct).Name()}
+		if got := oracleNames(res.Violations); !reflect.DeepEqual(got, want) {
+			t.Fatalf("early reports fire %v, want %v:\n%+v\n%s", got, want, res.Violations, res.Trace)
+		}
+		expectValues(t, res, "1", "0")
+	})
 }
 
 // A core that never clears the in-flight slot after a failure starves the
@@ -193,7 +224,7 @@ func TestGateStuckCore(t *testing.T) {
 		FaultEntry{At: 5, Until: 6, Kind: FaultDrop, P: 1},
 	)
 	res := gate(t, s, gCounterSubject{}, stuck(gCounterSubject{}),
-		Convergence().Name(), CounterSum().Name(), EventualDelivery(OriginAlive, Direct).Name())
+		Convergence().Name(), CounterSum().Name(), EventualDelivery(Direct).Name())
 	expectValues(t, res, "2", "0")
 }
 
@@ -230,7 +261,7 @@ func TestGateLeakVersusStuckOnIndependentDeltas(t *testing.T) {
 	})
 	t.Run("stuck", func(t *testing.T) {
 		res := gate(t, s, pnCounterSubject{}, stuck(pnCounterSubject{}),
-			Convergence().Name(), CounterSum().Name(), EventualDelivery(OriginAlive, Direct).Name())
+			Convergence().Name(), CounterSum().Name(), EventualDelivery(Direct).Name())
 		expectValues(t, res, "1", "0")
 	})
 }

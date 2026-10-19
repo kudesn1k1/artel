@@ -79,13 +79,15 @@ func (t *Trace) add(e Event) int {
 }
 
 // History distils the trace for oracles: the nodes (one observe row each),
-// the accepted ops, every send, every delivery with its send link and the
-// receiver's refusal, the nodes whose last lifecycle row is a crash, the
-// nodes that ever restarted, and the instant of the observe rows.
+// the accepted ops with the incarnation that applied each, every send, every
+// delivery with its send link and the receiver's refusal, the nodes whose
+// last lifecycle row is a crash, the nodes that ever restarted, and the
+// instant of the observe rows.
 func (t Trace) History() History {
 	nodes := make(map[string]struct{})
 	down := make(map[string]bool)
 	restarted := make(map[string]struct{})
+	restarts := make(map[string]int)
 	h := History{
 		Ops:        make([]Op, 0, len(t.Events)),
 		Sends:      make([]Send, 0, len(t.Events)),
@@ -99,7 +101,7 @@ func (t Trace) History() History {
 			h.End = ev.T
 		case EventOp:
 			if ev.Err == "" {
-				h.Ops = append(h.Ops, Op{T: ev.T, Seq: ev.Seq, Node: ev.Node, Op: ev.Op})
+				h.Ops = append(h.Ops, Op{T: ev.T, Seq: ev.Seq, Node: ev.Node, Op: ev.Op, Inc: 1 + restarts[ev.Node]})
 			}
 		case EventSend:
 			h.Sends = append(h.Sends, Send{T: ev.T, Seq: ev.Seq, From: ev.Node, To: ev.Peer, Kind: ev.MsgKind})
@@ -110,6 +112,7 @@ func (t Trace) History() History {
 		case EventRestart:
 			down[ev.Node] = false
 			restarted[ev.Node] = struct{}{}
+			restarts[ev.Node]++
 		}
 	}
 

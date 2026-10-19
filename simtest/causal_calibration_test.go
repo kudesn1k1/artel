@@ -25,7 +25,7 @@ import (
 // why the set is not on this protocol yet.
 
 func setOracles() []Oracle {
-	return []Oracle{Convergence(), EventualDelivery(OriginAlive, Direct)}
+	return []Oracle{Convergence(), EventualDelivery(Direct)}
 }
 
 func expectOracles(t *testing.T, res Result, want ...string) {

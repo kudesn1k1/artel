@@ -425,6 +425,10 @@ func nodeID(node int) string {
 	return fmt.Sprintf("n%d", node)
 }
 
+func replicaID(id string, incarnation int) string {
+	return fmt.Sprintf("%s#%d", id, incarnation)
+}
+
 type eventHeap []queuedEvent
 
 func (h eventHeap) Len() int { return len(h) }

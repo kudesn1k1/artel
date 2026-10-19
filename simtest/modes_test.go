@@ -250,7 +250,7 @@ func TestShrinkKeepsTheSameFailure(t *testing.T) {
 		Ops: []OpEntry{{At: 3, Node: 0, Op: "noop"}, {At: 7, Node: 0, Op: "noop"}},
 	}
 	sub := failIfOpCountAtLeast(2)
-	oracles := []Oracle{Convergence(), EventualDelivery(OriginAlive, Relay)}
+	oracles := []Oracle{Convergence(), EventualDelivery(Relay)}
 
 	before := Run(s, sub, oracles...)
 	if want := []string{Convergence().Name()}; !reflect.DeepEqual(oracleNames(before.Violations), want) {
